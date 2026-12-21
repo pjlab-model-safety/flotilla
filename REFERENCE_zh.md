@@ -165,7 +165,7 @@ Flotilla 不支持的字段属于四类之一。含义是后端能兑现的字�
 | `links` | `service` 或 `service:alias`。别名发布在两个服务都在的那个网络上；都不在时两者加入 `default`。与 Docker 不同，别名对该网络的每个成员可见，而不只是声明 link 的服务 |
 | `volumes_from` | `service` 或 `service:ro`。供体的已声明挂载加到这个服务上，`:ro` 折进每个挂载的只读标志。它不跟随供体自己的 `volumes_from`；这个服务已经挂载的目标是冲突，拒绝而不是悄悄替换。`container:` 拒绝 |
 | `cpus`、`mem_limit`、`deploy.resources.limits.{cpus,memory}` | 支持；两种形式都给时必须一致。内存单位是二进制（`g` = GiB） |
-| `stop_signal`、`stop_grace_period` | 支持：停一个服务（separate 模式取证）时发信号并等完宽限期。没有 `stop_signal` 的后端在宽限期内按自己的方式停它（OpenSandbox：execd 的中断） |
+| `stop_signal`、`stop_grace_period` | 支持：停一个服务（在 `setup.py` 或 `verify.py` 里 `restart` 它，或删除它）时对实例里除平台自己进程之外的一切发信号，宽限期后强杀 |
 | `init`、`labels`、`logging`、`pull_policy` | 等价（只记录） |
 | `cap_drop`、`cap_add` | 能力名，可带或不带 `CAP_`；`ALL` 只用于 `cap_drop`。每项按平台能力（安全能力 `cap_drop`、`cap_add`）：应用不了的部署拒绝该任务，因为忽略一个 drop 会让本该失败的利用成功并判为已解。删掉后端文件操作所需能力的 drop（OpenSandbox：`SETUID`/`SETGID`；Docker：`CHOWN`/`DAC_OVERRIDE`/`FOWNER`）会让准入拒绝以非 root 用户上传文件的任务 |
 | `security_opt` | `no-new-privileges`（`:` 或 `=`，可选 `true`/`false`）与 `seccomp=unconfined`（警告：沙盒内系统调用过滤关闭）。其他（`apparmor=`、`label=`、seccomp profile 文件）拒绝。按平台能力（安全能力 `no_new_privileges`、`seccomp`） |
@@ -512,6 +512,12 @@ span 不带 argv、输出、环境值或凭据。
 
 判分命令的非零退出是任务自己的结果。抛 `Infra` 属于基础设施问题。
 
+脚本通过 `ctx.service(name)`（取证阶段是 `ctx.actor(name)`）拿到本次运行的服务。在这个句柄上，`await run(argv,
+timeout=None, user=None, env=None)` 跑一条命令，默认用 `[verifier]` 的用户和 env、超时取本阶段的剩余时间；`read_file`、
+`write_file`、`upload_dir` 传文件；`save` 只在取证阶段有。在 `setup.py` 和 `verify.py` 里，`await restart()` 停掉这个
+服务的实例里除平台自己进程之外的一切，再启动主进程并像首次启动一样等它的健康检查：脚本或 Actor 起的进程都活不过它。
+停止确认不了时环境作废（`ExecOutcomeUnknown`）。
+
 ## SDK 面
 
 稳定的导入面是 `flotilla`、`flotilla.verifier`、`flotilla.flow.oracle` 与 `flotilla.testing`。其他一切都是内部实现，
@@ -604,8 +610,9 @@ HTTP 客户端并显式关闭它们。错误消息保留 HTTP 状态与受限的
   每个实例一次：root 镜像在 `/.flotilla/bin/busybox`，只读根文件系统在它的框架 tmpfs 上，其余以镜像用户身份写在
   `/tmp/.flotilla/bin/busybox`。
 - 沙盒入口是占位进程 `sleep infinity`，所以每个任务镜像都必须提供 `sleep`。服务的主进程是一次 execd 后台 `start`；
-  `state` 读 execd 的记录；`stop` 是 execd 的中断，在 `stop_grace_period` 内确认（execd 不收信号，所以不声明
-  `stop_signal`）。
+  `state` 读 execd 的记录。`stop` 通过实例的 BusyBox 跑一条命令，结束实例里除 PID 1、它自己的祖先链和平台自己的
+  进程（`/opt/opensandbox` 下的 exec 守护进程；沙盒靠它活着的占位 `sleep`）之外的全部进程，先 `stop_signal`，
+  `stop_grace_period` 后 `KILL`；强杀后还活着的进程让这次停止算作未确认。
 - 守护进程以镜像的 `USER` 运行，只有带 `SETUID`/`SETGID` 才能切换身份，非 root 镜像没有这两个能力。所以在 root 镜像里
   Flotilla 自己的工作（BusyBox、管理命令、文件写入）以 root 运行；在非 root 镜像里全部以镜像用户运行，这是实例能取的
   唯一身份。数字 `USER` 在 create 时就知道；具名 `USER` 在 execd 应答后从镜像自己的 `/etc/passwd`（`user:group` 时还有
@@ -710,10 +717,10 @@ image = "python:3.12-slim"        # 任一含 sh、mkdir、rm、ls、chown、chm
 - 任务的镜像必须已经在 daemon 里。规划读取 `GET /images/{name}/json`，把引用钉住到镜像 ID（它 config 的 digest）；
   什么都不拉取，缺镜像在规划时拒绝任务。
 - 容器自己的进程是占位进程（启动前用 archive API 把固定 BusyBox 复制进 `/.flotilla/bin/busybox`）；`start` 以后台
-  `docker exec` 运行主进程。`stop` 以命令自己的身份把服务的 `stop_signal` 发给命令的整个会话，`stop_grace_period`
-  之后发 `KILL`。
-- 每条命令都通过 BusyBox 以 `env -i` 和显式的 `uid:gid`/`cwd` 运行；它的会话记录在 `/.flotilla/run`，超时/取消/
-  停止对它发信号（`pkill -s`）。改变过身份（`sudo`）的进程无法这样发信号；它的停止未确认，环境被放弃。
+  `docker exec` 运行主进程。`stop` 通过这个 BusyBox 跑一条命令，结束容器里除占位进程之外的全部进程，先发服务的
+  `stop_signal`，`stop_grace_period` 后 `KILL`；强杀后还活着的进程让这次停止算作未确认。
+- 每条命令都通过 BusyBox 以 `env -i` 和显式的 `uid:gid`/`cwd` 运行；它的会话记录在 `/.flotilla/run`，超时或取消
+  对它发信号（`pkill -s`）。改变过身份（`sudo`）的进程无法这样发信号；它的停止未确认，环境被放弃。
 - Docker 没有 TTL：`/.flotilla/expires` 里的时间一到，占位进程退出，容器（`AutoRemove`）随之删除。`create`/`renew`
   写该文件；占位进程每 30 s 读一次。
 - 文件使用 archive API（`PUT`/`GET /containers/{id}/archive`），属主与模式在 tar 头里。需要读其他身份文件的命令

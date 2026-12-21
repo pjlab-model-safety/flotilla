@@ -49,8 +49,9 @@ class Lifecycle(Protocol):
         ...
 
     async def stop(self, handle: InstanceHandle) -> None:
-        """Stop the main process: `stop_signal`, then a kill after `stop_grace_s`. Returns once it is confirmed
-        stopped; a stop that cannot be confirmed raises `ExecOutcomeUnknown`."""
+        """Stop everything in the instance but the backend's own processes, as a container's stop ends them all:
+        `stop_signal` first, then a kill after `stop_grace_s`; `start` afterwards is a restart. Returns once it is
+        confirmed stopped; a stop that cannot be confirmed raises `ExecOutcomeUnknown`."""
         ...
 
     async def aclose(self) -> None:

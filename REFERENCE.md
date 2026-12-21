@@ -183,7 +183,7 @@ never here: it is platform-dependent, kept in the plan, and checked before any s
 | `links` | `service` or `service:alias`. The alias is published on a network both services are on; when they share none both join `default`. Unlike Docker, the alias is visible to every member of that network, not only the service that declared the link |
 | `volumes_from` | `service` or `service:ro`. The donor's declared mounts are added to this service, with `:ro` folded into each one's read-only flag. It does not follow the donor's own `volumes_from`, and a target this service already mounts is a conflict, rejected rather than silently replaced. `container:` is rejected |
 | `cpus`, `mem_limit`, `deploy.resources.limits.{cpus,memory}` | Supported; if both forms are given they must agree. Memory units are binary (`g` = GiB) |
-| `stop_signal`, `stop_grace_period` | Supported: stopping a service (separate-mode collect) sends the signal and waits out the grace period. A backend without `stop_signal` stops it its own way within the grace period (OpenSandbox: execd's interrupt) |
+| `stop_signal`, `stop_grace_period` | Supported: stopping a service (its `restart` from `setup.py` or `verify.py`, and its deletion) sends the signal to everything in the instance but the platform's own processes, and kills after the grace period |
 | `init`, `labels`, `logging`, `pull_policy` | Equivalent (recorded only) |
 | `cap_drop`, `cap_add` | Capability names, with or without `CAP_`; `ALL` only in `cap_drop`. Each is platform-dependent (security capabilities `cap_drop`, `cap_add`): a deployment that cannot apply one refuses the task, because ignoring a drop would let an exploit that should fail succeed and grade as solved. A drop that removes a capability the backend's file operations need (OpenSandbox: `SETUID`/`SETGID`; Docker: `CHOWN`/`DAC_OVERRIDE`/`FOWNER`) makes admission refuse a task that uploads files as a non-root user |
 | `security_opt` | `no-new-privileges` (`:` or `=`, optional `true`/`false`) and `seccomp=unconfined` (warning: syscall filtering off inside the sandbox). Anything else (`apparmor=`, `label=`, seccomp profile files) is rejected. Platform-dependent (security capabilities `no_new_privileges`, `seccomp`) |
@@ -576,6 +576,13 @@ A task's `tests/verify.py` (and, where the task declares them, `tests/setup.py`,
 
 A nonzero exit from a grading command is the task's own result. Raising `Infra` is infrastructure.
 
+The scripts reach the trial's services through `ctx.service(name)` (`ctx.actor(name)` in collect). On that handle,
+`await run(argv, timeout=None, user=None, env=None)` runs a command as `[verifier]`'s user and env by default, with
+the phase's remaining time as its timeout; `read_file`, `write_file` and `upload_dir` move files; `save` is collect's.
+In `setup.py` and `verify.py`, `await restart()` stops everything in the service's instance but the platform's own
+processes and starts the main process again, waiting for its healthcheck as at first start: nothing a script or an
+Actor started survives it. A stop that cannot be confirmed voids the environment (`ExecOutcomeUnknown`).
+
 ## SDK surface
 
 The stable import surface is `flotilla`, `flotilla.verifier`, `flotilla.flow.oracle` and `flotilla.testing`.
@@ -683,8 +690,10 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
   in a root image and on the framework tmpfs of a read-only root, at `/tmp/.flotilla/bin/busybox` as the image user
   otherwise.
 - The sandbox entrypoint is the placeholder `sleep infinity`, so every task image must provide `sleep`. The service's
-  main process is an execd background `start`; `state` reads execd's record; `stop` is execd's interrupt, confirmed
-  within `stop_grace_period` (execd takes no signal, so no `stop_signal` is declared).
+  main process is an execd background `start`; `state` reads execd's record. `stop` runs one command through the
+  instance's BusyBox that ends every process in the instance but PID 1, its own chain and the platform's own (the
+  exec daemon under `/opt/opensandbox`; the placeholder `sleep`, which the sandbox lives on), with `stop_signal`
+  first and `KILL` after `stop_grace_period`; a process that outlives the kill makes the stop unconfirmed.
 - The daemon runs as the image's `USER` and switches identity only with `SETUID`/`SETGID`, which a non-root image
   does not have. So in a root image Flotilla's own work (BusyBox, management commands, file writes) runs as root;
   in a non-root image all of it runs as the image user, the one identity the instance can take. A numeric `USER` is
@@ -809,10 +818,11 @@ image = "python:3.12-slim"        # any local image with sh, mkdir, rm, ls, chow
 - A task's images must already be in the daemon. Planning reads `GET /images/{name}/json` and pins the reference to
   the image ID (the digest of its config); nothing is pulled, and a missing image refuses the task at planning.
 - A container's own process is the placeholder (pinned BusyBox copied into `/.flotilla/bin/busybox` with the archive
-  API before start); `start` runs the main process as a background `docker exec`. `stop` sends the service's
-  `stop_signal` to the command's whole session and `KILL` after `stop_grace_period`, as the command's own identity.
+  API before start); `start` runs the main process as a background `docker exec`. `stop` runs one command through
+  that BusyBox that ends every process in the container but the placeholder, with the service's `stop_signal` first
+  and `KILL` after `stop_grace_period`; a process that outlives the kill makes the stop unconfirmed.
 - Every command runs through BusyBox with `env -i` and an explicit `uid:gid`/`cwd`; its session is recorded in
-  `/.flotilla/run`, and a timeout/cancel/stop signals it (`pkill -s`). A process that changed identity (`sudo`) cannot
+  `/.flotilla/run`, and a timeout or cancel signals it (`pkill -s`). A process that changed identity (`sudo`) cannot
   be signalled that way; its stop is unconfirmed and the environment is given up.
 - Docker has no TTL: the placeholder exits once the time in `/.flotilla/expires` passes, and the container
   (`AutoRemove`) is removed with it. `create`/`renew` write that file; the placeholder reads it every 30 s.

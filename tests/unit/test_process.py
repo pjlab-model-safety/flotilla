@@ -141,6 +141,49 @@ async def test_launch_on_readonly_rootfs_is_the_same(platform: FakePlatform, clo
     assert platform.process_spec(handles["web"].iid, pid).argv == ("serve",)
 
 
+# ───────────────────────────── Restart ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_restart_stops_the_instance_then_starts_the_main_process_again_and_waits_for_it(
+    platform: FakePlatform, clock: ManualClock
+) -> None:
+    plan = _plan({"web": _unit(healthcheck=_hc())})
+    script = Script(platform)
+    handles = await _handles(platform, script, plan)
+    await clock.run(process.start_all(platform, clock, plan, handles))
+    [first] = platform.pids(handles["web"].iid)
+    logged = len(platform.log)
+    await clock.run(process.restart(platform, clock, handles["web"], "web", plan.units["web"]))
+    assert platform.log[logged:][:2] == [("stop", handles["web"].iid), ("start", handles["web"].iid)]
+    second = platform.main_pid(handles["web"].iid)
+    assert second is not None and second != first
+    assert platform.process_spec(handles["web"].iid, second).argv == ("serve",)
+    assert script.checks("web") == 2  # the healthcheck ran at first start and again after the restart
+
+
+@pytest.mark.asyncio
+async def test_restart_whose_stop_is_unconfirmed_is_unknown_and_starts_nothing(
+    platform: FakePlatform, clock: ManualClock
+) -> None:
+    plan = _plan({"web": _unit()})
+    script = Script(platform)
+    handles = await _handles(platform, script, plan)
+    platform.inject_fault("stop", ExecOutcomeUnknown("stop could not be confirmed"))
+    with pytest.raises(ExecOutcomeUnknown):
+        await clock.run(process.restart(platform, clock, handles["web"], "web", plan.units["web"]))
+    assert platform.log[-1] == ("stop", handles["web"].iid) and not platform.pids(handles["web"].iid)
+
+
+@pytest.mark.asyncio
+async def test_restart_of_a_unit_without_a_command_only_stops(platform: FakePlatform, clock: ManualClock) -> None:
+    plan = _plan({"web": _unit(command=None)})
+    script = Script(platform)
+    handles = await _handles(platform, script, plan)
+    await clock.run(process.restart(platform, clock, handles["web"], "web", plan.units["web"]))
+    assert platform.log[-1] == ("stop", handles["web"].iid)
+
+
 @pytest.mark.asyncio
 async def test_tail_reads_last_nbytes_and_decodes(platform: FakePlatform, clock: ManualClock) -> None:
     plan = _plan({"web": _unit()})

@@ -136,9 +136,10 @@ class SandboxRoot:
         """Change the owner of `key` itself to `uid:gid`, not recursively."""
         await self._run(("chown", f"{uid}:{gid}", "--", self.path(key)))
 
-    async def execute(self, argv: tuple[str, ...], *, timeout_s: float) -> ExecResult:
-        """Run a configured management tool with an explicit, bounded lifetime."""
-        return await self._run(argv, timeout_s=timeout_s, env={**_ENV, **self._tool_env})
+    async def execute(self, argv: tuple[str, ...], *, timeout_s: float, check: bool = True) -> ExecResult:
+        """Run a configured management tool with an explicit, bounded lifetime; `check=False` returns a non-zero
+        exit to the caller."""
+        return await self._run(argv, timeout_s=timeout_s, env={**_ENV, **self._tool_env}, check=check)
 
     async def write(self, key: str, data: bytes, *, mode: int, uid: int, gid: int) -> None:
         """Write as root, then set the target owner and mode. The parent must exist.
