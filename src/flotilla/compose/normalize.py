@@ -37,7 +37,8 @@ from flotilla.models.platform import (
 )
 
 DEFAULT_NETWORK = "default"
-KEEPALIVE = ("sh", "-c", "sleep infinity")
+# A plain number rather than `sleep infinity`, which BusyBox before 1.30 rejects (see PLACEHOLDER_ENTRYPOINT).
+KEEPALIVE = ("sh", "-c", "sleep 2147483647")
 
 # Service fields that are only recorded: they do not affect flotilla's behavior.
 _EQUIVALENT = {

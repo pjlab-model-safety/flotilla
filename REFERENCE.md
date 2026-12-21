@@ -85,7 +85,7 @@ task/
 
 - The main (agent) service is always named `main`. A task without a `main` service is rejected.
 - Without a Compose file, the task has a single `main` service running `[environment].docker_image`.
-- With a Compose file, `main` gets `command: ["sh", "-c", "sleep infinity"]` unless the Compose file overrides it. The
+- With a Compose file, `main` gets `command: ["sh", "-c", "sleep 2147483647"]` unless the Compose file overrides it. The
   task's Compose file is merged on top, as with `docker compose -f base -f task`.
 - Service names must match `[A-Za-z0-9][A-Za-z0-9_.-]*`.
 
@@ -702,7 +702,8 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
   0755) via two file requests before the instance's first command, once per instance: at `/.flotilla/bin/busybox`
   in a root image and on the framework tmpfs of a read-only root, at `/tmp/.flotilla/bin/busybox` as the image user
   otherwise.
-- The sandbox entrypoint is the placeholder `sleep infinity`, so every task image must provide `sleep`. The service's
+- The sandbox entrypoint is the placeholder `sleep 2147483647` (a plain number: BusyBox before 1.30 rejects
+  `infinity`), so every task image must provide `sleep`. The service's
   main process is an execd background `start`; `state` reads execd's record. `stop` runs one command through the
   instance's BusyBox that ends every process in the instance but PID 1, its own chain and the platform's own (the
   exec daemon under `/opt/opensandbox`; the placeholder `sleep`, which the sandbox lives on), with `stop_signal`
