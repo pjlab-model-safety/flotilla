@@ -9,20 +9,14 @@ from flotilla.platform.toolkit import InstanceRoot
 
 
 class Files(_State):
+    """A non-root image's daemon writes as itself whatever owner was asked for (`Execd` drops the identity)."""
+
     def files(self, handle: InstanceHandle) -> FileRoot:
         platform: Platform = self  # type: ignore[assignment]  # the parts are one object (OpenSandboxPlatform)
         return InstanceRoot(platform, handle, limit=self.caps.max_transfer_bytes)
 
-    async def _writer(self, iid: str, uid: int, gid: int) -> tuple[int, int]:
-        """The identity a file write uses: the requested owner, except in an image whose USER is not root, where
-        the platform lets that user alone write."""
-        if (await self._unit_of(iid)).image_user is None:
-            return uid, gid
-        return await self._identity_of(iid)
-
     async def make_dir(self, handle: InstanceHandle, path: str, *, mode: int, uid: int, gid: int) -> None:
         execd = await self._execd_of(handle.iid)
-        uid, gid = await self._writer(handle.iid, uid, gid)
         await execd.make_dir(path, mode=mode, uid=uid, gid=gid)
 
     async def write_file(
@@ -36,7 +30,6 @@ class Files(_State):
         gid: int,
     ) -> None:
         execd = await self._execd_of(handle.iid)
-        uid, gid = await self._writer(handle.iid, uid, gid)
         await execd.write_file(path, data, mode=mode, uid=uid, gid=gid)
 
     async def read_file(self, handle: InstanceHandle, path: str) -> bytes:

@@ -29,8 +29,6 @@ from flotilla.platform.toolkit import check_env_keys, confirm_stopped, env_alias
 
 BUSYBOX = "/.flotilla/bin/busybox"  # static busybox of a root image; applets sh, env, ip, chown, chmod, base64
 SYSTEM_FILES = frozenset({"/etc/hosts", "/etc/resolv.conf"})
-PASSWD_FILE = "/etc/passwd"
-GROUP_FILE = "/etc/group"
 _SYSTEM_FILE_LIMIT = 1024 * 1024
 _SYSTEM_FILE_TIMEOUT_S = 30.0
 #: Response header of `GET /command/{id}/logs`: the next read position. A byte offset in this
@@ -228,41 +226,24 @@ def _octal_mode(mode: int) -> int:
 
 
 def identity_prefix(uid: int, gid: int) -> str:
+    """The file API's identity route for a root image's daemon, which can switch to any `(uid, gid)`; a non-root
+    image's daemon has one identity, its own, and its file routes carry none (`Execd`)."""
     return f"/v1/filesystem/{uid}/{gid}"
-
-
-def named_identity(user: str, group: str, passwd: str, groups: str) -> tuple[int, int]:
-    """The (uid, gid) an image USER of `user[:group]` names, by Docker's rules from the image's own `/etc/passwd`
-    and `/etc/group`: a name takes its passwd entry's uid and primary group, a number is itself with gid 0; a
-    group is a number or a group entry. A name with no entry is an error, as it is for Docker."""
-    uid: int | None
-    gid: int | None = None
-    if user.isdigit():
-        uid = int(user)
-    else:
-        entry = _lookup(passwd, user, "user", PASSWD_FILE)
-        uid, gid = int(entry[2]), int(entry[3])
-    if group:
-        gid = int(group) if group.isdigit() else int(_lookup(groups, group, "group", GROUP_FILE)[2])
-    return uid, gid if gid is not None else 0
-
-
-def _lookup(table: str, name: str, kind: str, path: str) -> list[str]:
-    """The colon-separated fields of the `name:` line of a passwd or group file; no line is an error."""
-    for line in table.splitlines():
-        fields = line.split(":")
-        if len(fields) >= 4 and fields[0] == name:
-            return fields
-    raise FlotillaError(
-        f"image USER {kind} {name!r} is not in the image's {path}", category=ErrorCategory.INVALID, retryable=False
-    )
 
 
 # Execd: the exec channel of one instance
 
 
 class Execd:
-    """Exec, background processes, and file ops on one instance's execd. `http` targets it (via the server proxy)."""
+    """Exec, background processes, and file ops on one instance's execd. `http` targets it (via the server proxy).
+
+    `identity` is the identity flotilla's own work (`ProcessSpec.as_image_user`) runs as: (0, 0) in a root image.
+    None in an image whose USER is not root: the platform's daemon inherits that user and cannot switch from it
+    (no CAP_SETUID/CAP_SETGID), and the numeric identity is not Docker's (the daemon takes the uid's primary group
+    from the image's `/etc/passwd`, whatever the USER's gid half says, and its file API refuses even that identity
+    when the uid has no entry). So every command and file request of such an instance carries no identity at all:
+    the daemon's own is the only one there is, and it is the image user's. What a caller asked for is dropped.
+    """
 
     #: Total deadline slack (s) for command requests: foreground uses `ProcessSpec.timeout_s` + this (execd needs
     #: time to kill the group and finish SSE), background start uses it alone. Read timeouts can't bound commands --
@@ -419,11 +400,15 @@ class Execd:
         )
         return body
 
+    def _route(self, uid: int, gid: int) -> str:
+        """The file API's prefix: the identity's in a root image, none in a non-root one (the daemon's own)."""
+        return "" if self._identity is None else identity_prefix(uid, gid)
+
     async def make_dir(self, path: str, *, mode: int, uid: int, gid: int) -> None:
         """`/v1/filesystem/{uid}/{gid}/directories`: `mkdir -p` as the route's identity, with the requested mode."""
         await self._http.request(
             "POST",
-            f"{identity_prefix(uid, gid)}/directories",
+            f"{self._route(uid, gid)}/directories",
             idempotent=True,
             json={path: {"mode": _octal_mode(mode)}},
         )
@@ -439,7 +424,7 @@ class Execd:
         content_type, body = await asyncio.to_thread(multipart_upload, path, data, mode)
         await self._http.request(
             "POST",
-            f"{identity_prefix(uid, gid)}/files/upload",
+            f"{self._route(uid, gid)}/files/upload",
             idempotent=True,
             content=body,
             headers={"Content-Type": content_type},
@@ -525,21 +510,19 @@ def command_body(
     """`RunCommandRequest`: the command holds only variable names, values go in `envs`; timeout is in ms.
 
     The wrapped command is sent as `argv`, through the instance's BusyBox at `busybox` (argv's own leading
-    `BUSYBOX` is that path too). `identity` is the instance's image user, which `as_image_user` runs as.
+    `BUSYBOX` is that path too). `identity` is the instance's image user, which `as_image_user` runs as; None in
+    a non-root image, where no identity is sent at all and the daemon's own (the image user's) is taken whatever
+    the caller asked for (`Execd`).
     """
     check_env_keys(proc.env)
     argv = proc.argv
     if argv and argv[0] == BUSYBOX:
         argv = (busybox, *argv[1:])
     wrapped = wrap_argv(argv, list(proc.env), redirections(proc), busybox=busybox)
-    uid, gid = proc.uid, proc.gid
-    if proc.as_image_user:
-        if identity is None:
-            raise FlotillaError(
-                "the instance's image user is not known yet", category=ErrorCategory.INVALID, retryable=False
-            )
-        uid, gid = identity
-    body: dict[str, Any] = {"cwd": proc.cwd, "background": background, "uid": uid, "gid": gid, "argv": wrapped}
+    body: dict[str, Any] = {"cwd": proc.cwd, "background": background}
+    if identity is not None:
+        body["uid"], body["gid"] = identity if proc.as_image_user else (proc.uid, proc.gid)
+    body["argv"] = wrapped
     if proc.env:
         aliases = env_aliases(list(proc.env))
         body["envs"] = {aliases[key]: value for key, value in proc.env.items()}

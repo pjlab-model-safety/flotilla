@@ -4,8 +4,9 @@ This read used to belong to a builder that had the image locally and could creat
 from it. The planner has only the config blob, which is enough for everything a trial needs:
 the main process argv, the working directory, and the healthcheck the image declares.
 
-Identity is not resolved here. A named `USER` would have to be looked up in the image's own
-`/etc/passwd`, which means pulling the image; `plan_task` refuses such a task instead.
+Identity is not resolved here. A named Compose `user` would have to be looked up in the image's own
+`/etc/passwd`, which means pulling the image; `plan_task` refuses such a task instead. The image's own USER
+is passed on as declared (`ImageMeta.non_root_image_user`).
 """
 
 from __future__ import annotations

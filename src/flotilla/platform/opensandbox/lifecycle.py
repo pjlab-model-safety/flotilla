@@ -10,7 +10,6 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from flotilla.models.plan import image_identity
 from flotilla.platform.base import (
     Clock,
     ErrorCategory,
@@ -231,7 +230,7 @@ class Lifecycle(_State):
             privileged=privileged_runtime(spec),
             declared=self._declares_ownership(spec),
             image_user=spec.non_root_image_user,
-            identity=image_identity(spec.non_root_image_user),
+            identity=None if spec.non_root_image_user is not None else (0, 0),
             busybox=USER_BUSYBOX if spec.non_root_image_user is not None and not spec.readonly_rootfs else BUSYBOX,
         )
         body = self._create_body(spec, unit.token)

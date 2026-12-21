@@ -18,7 +18,7 @@ import pytest
 from flotilla.compose.plan_task import EnvironmentResources, PlanError, plan_task
 from flotilla.compose.task import load_task
 from flotilla.core.admission import admission_errors
-from flotilla.models.plan import Upload, image_identity
+from flotilla.models.plan import Upload
 from flotilla.models.platform import EnvironmentRequirements, TpuRequest
 from flotilla.platform.base import Capabilities, Resources
 from flotilla.runtime.client import with_resources
@@ -486,27 +486,6 @@ def test_a_compose_user_overrides_the_image_user_and_the_image_user_still_travel
     assert result.units["main"].context.uid == 1000
     assert result.units["main"].non_root_image_user == "appuser"
     assert not list(admission_errors(result, replace(caps, non_root_image_user=True)))
-
-
-@pytest.mark.parametrize(
-    ("user", "identity"),
-    [
-        (None, (0, 0)),
-        ("", (0, 0)),
-        ("0", (0, 0)),
-        ("root", (0, 0)),
-        ("root:root", (0, 0)),
-        ("1000", (1000, 0)),
-        ("1000:1000", (1000, 1000)),
-        ("appuser", None),
-        ("1000:appgroup", None),
-        ("appuser:1001", None),
-    ],
-)
-def test_image_identity_follows_docker(user: str | None, identity: tuple[int, int] | None) -> None:
-    """Root forms are (0, 0); a numeric USER is itself with gid 0 unless the image names one; a name anywhere
-    is only known inside the image."""
-    assert image_identity(user) == identity
 
 
 def test_a_numeric_compose_user_runs_as_itself(tmp_path: Path) -> None:

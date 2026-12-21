@@ -30,7 +30,6 @@ from flotilla.platform.opensandbox.execd import (
     fold_exec,
     identity_prefix,
     multipart_upload,
-    named_identity,
     parse_events,
 )
 from flotilla.platform.opensandbox.http import Http, RetryPolicy
@@ -43,9 +42,16 @@ Handler = Callable[[httpx.Request], httpx.Response]
 CURRENT = ExecdSettings()
 
 
+def _client(handler: Handler, clock: ManualClock) -> Http:
+    return Http(
+        httpx.AsyncClient(base_url="http://execd.test", transport=httpx.MockTransport(handler)),
+        clock,
+        RetryPolicy(attempts=3, initial_s=1.0, cap_s=4.0),
+    )
+
+
 def _execd(handler: Handler, clock: ManualClock, settings: ExecdSettings = CURRENT) -> Execd:
-    client = httpx.AsyncClient(base_url="http://execd.test", transport=httpx.MockTransport(handler))
-    return Execd(Http(client, clock, RetryPolicy(attempts=3, initial_s=1.0, cap_s=4.0)), settings)
+    return Execd(_client(handler, clock), settings)
 
 
 def _sse(*events: str) -> str:
@@ -204,51 +210,25 @@ def test_names_sh_cannot_reference_travel_under_aliases() -> None:
     assert "single-node" not in json.dumps(body["argv"])  # values only in envs
 
 
-def test_management_commands_run_as_the_instance_image_user_through_its_busybox() -> None:
-    """A non-root image: flotilla's own commands (`as_image_user`) take the image user's identity and the
-    BusyBox under /tmp; the service's own commands keep their identity and only follow the BusyBox."""
-    proc = ProcessSpec((BUSYBOX, "stat", "/x"), 0, 0, "/", {}, 5.0, as_image_user=True)
-    body = command_body(proc, background=False, identity=(1000, 0), busybox=USER_BUSYBOX)
-    assert (body["uid"], body["gid"]) == (1000, 0)
+def test_a_non_root_instance_sends_no_identity() -> None:
+    """A non-root image: its daemon has one identity, its own, so no command carries one, whether flotilla's own
+    (`as_image_user`) or the service's; all run through the BusyBox under /tmp."""
+    own = ProcessSpec((BUSYBOX, "stat", "/x"), 0, 0, "/", {}, 5.0, as_image_user=True)
+    body = command_body(own, background=False, identity=None, busybox=USER_BUSYBOX)
+    assert "uid" not in body and "gid" not in body
     assert body["argv"] == wrap_argv((USER_BUSYBOX, "stat", "/x"), [], busybox=USER_BUSYBOX)
     assert body["argv"][0] == USER_BUSYBOX and f"exec {USER_BUSYBOX} env -i" in body["argv"][3]
-    workload = command_body(_proc(("true",)), background=True, identity=(1000, 0), busybox=USER_BUSYBOX)
+    workload = command_body(_proc(("true",)), background=True, identity=None, busybox=USER_BUSYBOX)
+    assert "uid" not in workload and "gid" not in workload and workload["argv"][0] == USER_BUSYBOX
+
+
+def test_a_root_instance_sends_the_identity_asked_for() -> None:
+    """A root image: flotilla's own commands run as root, the service's as the identity the plan gave them."""
+    own = ProcessSpec((BUSYBOX, "stat", "/x"), 1000, 1000, "/", {}, 5.0, as_image_user=True)
+    body = command_body(own, background=False, identity=(0, 0))
+    assert (body["uid"], body["gid"]) == (0, 0) and body["argv"][0] == BUSYBOX
+    workload = command_body(_proc(("true",)), background=True, identity=(0, 0))
     assert (workload["uid"], workload["gid"]) == (1000, 1000)
-    assert workload["argv"][0] == USER_BUSYBOX
-    with pytest.raises(FlotillaError, match="image user is not known"):
-        command_body(proc, background=False, identity=None, busybox=USER_BUSYBOX)
-
-
-@pytest.mark.parametrize(
-    ("user", "group", "passwd", "groups", "identity"),
-    [
-        ("appuser", "", "root:x:0:0::/root:/bin/sh\nappuser:x:1000:1000::/home/appuser:/bin/sh\n", "", (1000, 1000)),
-        ("1000", "", "", "", (1000, 0)),
-        ("1000", "1000", "", "", (1000, 1000)),
-        ("1000", "appgroup", "", "appgroup:x:1001:\n", (1000, 1001)),
-        (
-            "appuser",
-            "appgroup",
-            "appuser:x:1000:1000::/home/appuser:/bin/sh\n",
-            "appgroup:x:1001:\n",
-            (1000, 1001),
-        ),
-        ("appuser", "1001", "appuser:x:1000:1000::/home/appuser:/bin/sh\n", "", (1000, 1001)),
-    ],
-)
-def test_named_identity_follows_docker(
-    user: str, group: str, passwd: str, groups: str, identity: tuple[int, int]
-) -> None:
-    assert named_identity(user, group, passwd, groups) == identity
-
-
-def test_named_identity_refuses_a_missing_entry() -> None:
-    passwd = "root:x:0:0::/root:/bin/sh\n"
-    with pytest.raises(FlotillaError, match=r"image USER user 'appuser' is not in the image's /etc/passwd") as exc:
-        named_identity("appuser", "", passwd, "")
-    assert exc.value.category is ErrorCategory.INVALID
-    with pytest.raises(FlotillaError, match=r"image USER group 'appgroup' is not in the image's /etc/group"):
-        named_identity("1000", "appgroup", passwd, "other:x:1002:\n")
 
 
 # ───────────────────────────── Pure functions: multipart encoding ─────────────────────────────
@@ -566,6 +546,11 @@ async def test_make_dir_posts_the_octal_mode_to_the_identity_route(clock: Manual
 
     await clock.run(_execd(handler, clock).make_dir("/.flotilla/bin", mode=0o755, uid=0, gid=0))
     assert captured == [("POST", f"{identity_prefix(0, 0)}/directories", {"/.flotilla/bin": {"mode": 755}})]
+    captured.clear()
+    # A non-root daemon: the route names no identity, whatever owner was asked for.
+    non_root = Execd(_client(handler, clock), CURRENT, identity=None)
+    await clock.run(non_root.make_dir("/tmp/.flotilla/bin", mode=0o755, uid=1000, gid=1000))
+    assert captured == [("POST", "/directories", {"/tmp/.flotilla/bin": {"mode": 755}})]
 
 
 @pytest.mark.asyncio
@@ -587,6 +572,10 @@ async def test_write_file_fixed_length_multipart_to_identity_route(clock: Manual
     assert captured["clen"] == str(len(captured["body"]))  # type: ignore[arg-type]
     assert data in captured["body"]  # type: ignore[operator]
     assert b'{"path": "/srv/f.txt", "mode": 644}' in captured["body"]  # type: ignore[operator]
+    # A non-root daemon: the route names no identity, whatever owner was asked for.
+    non_root = Execd(_client(handler, clock), CURRENT, identity=None, busybox=USER_BUSYBOX)
+    await clock.run(non_root.write_file("/tmp/.flotilla/bin/busybox", data, mode=0o755, uid=0, gid=0))
+    assert captured["path"] == "/files/upload" and data in captured["body"]  # type: ignore[operator]
 
 
 @pytest.mark.asyncio
@@ -719,12 +708,12 @@ async def test_system_file_encoded_exec_is_byte_exact(clock: ManualClock, path: 
 async def test_system_file_is_read_as_the_image_user_in_a_non_root_instance(clock: ManualClock) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        assert (body["uid"], body["gid"]) == (1000, 0)
+        assert "uid" not in body and "gid" not in body
         assert body["argv"][0] == USER_BUSYBOX and body["argv"][-3:-1] == [USER_BUSYBOX, "base64"]
         return httpx.Response(200, text=_sse('{"type":"execution_complete"}'))
 
     client = httpx.AsyncClient(base_url="http://execd.test", transport=httpx.MockTransport(handler))
-    execd = Execd(Http(client, clock, RetryPolicy(attempts=3)), CURRENT, identity=(1000, 0), busybox=USER_BUSYBOX)
+    execd = Execd(Http(client, clock, RetryPolicy(attempts=3)), CURRENT, identity=None, busybox=USER_BUSYBOX)
     assert await clock.run(execd.read_file("/etc/hosts")) == b""
 
 
