@@ -27,8 +27,10 @@ from flotilla.platform.opensandbox.http import Http
 from flotilla.platform.pacing import Gated
 from flotilla.platform.toolkit import check_env_keys, confirm_stopped, env_aliases, redirections, wrap_argv
 
-BUSYBOX = "/.flotilla/bin/busybox"  # static busybox written into each unit; applets sh, env, ip, chown, chmod, base64
+BUSYBOX = "/.flotilla/bin/busybox"  # static busybox of a root image; applets sh, env, ip, chown, chmod, base64
 SYSTEM_FILES = frozenset({"/etc/hosts", "/etc/resolv.conf"})
+PASSWD_FILE = "/etc/passwd"
+GROUP_FILE = "/etc/group"
 _SYSTEM_FILE_LIMIT = 1024 * 1024
 _SYSTEM_FILE_TIMEOUT_S = 30.0
 #: Response header of `GET /command/{id}/logs`: the next read position. A byte offset in this
@@ -229,6 +231,33 @@ def identity_prefix(uid: int, gid: int) -> str:
     return f"/v1/filesystem/{uid}/{gid}"
 
 
+def named_identity(user: str, group: str, passwd: str, groups: str) -> tuple[int, int]:
+    """The (uid, gid) an image USER of `user[:group]` names, by Docker's rules from the image's own `/etc/passwd`
+    and `/etc/group`: a name takes its passwd entry's uid and primary group, a number is itself with gid 0; a
+    group is a number or a group entry. A name with no entry is an error, as it is for Docker."""
+    uid: int | None
+    gid: int | None = None
+    if user.isdigit():
+        uid = int(user)
+    else:
+        entry = _lookup(passwd, user, "user", PASSWD_FILE)
+        uid, gid = int(entry[2]), int(entry[3])
+    if group:
+        gid = int(group) if group.isdigit() else int(_lookup(groups, group, "group", GROUP_FILE)[2])
+    return uid, gid if gid is not None else 0
+
+
+def _lookup(table: str, name: str, kind: str, path: str) -> list[str]:
+    """The colon-separated fields of the `name:` line of a passwd or group file; no line is an error."""
+    for line in table.splitlines():
+        fields = line.split(":")
+        if len(fields) >= 4 and fields[0] == name:
+            return fields
+    raise FlotillaError(
+        f"image USER {kind} {name!r} is not in the image's {path}", category=ErrorCategory.INVALID, retryable=False
+    )
+
+
 # Execd: the exec channel of one instance
 
 
@@ -240,9 +269,19 @@ class Execd:
     #: execd pings every 3 seconds, so the gap never times out.
     HTTP_SLACK_S = 30.0
 
-    def __init__(self, http: Http, settings: ExecdSettings, *, gate: Gated | None = None) -> None:
+    def __init__(
+        self,
+        http: Http,
+        settings: ExecdSettings,
+        *,
+        identity: tuple[int, int] | None = (0, 0),
+        busybox: str = BUSYBOX,
+        gate: Gated | None = None,
+    ) -> None:
         self._http = http
         self.settings = settings
+        self._identity = identity
+        self.busybox = busybox
         self._gate = gate
 
     async def exec(self, proc: ProcessSpec, *, attempt: ExecAttempt | None = None) -> ExecResult:
@@ -253,7 +292,7 @@ class Execd:
         # The remote deadline is a crash fallback. The local deadline determines
         # timeout attribution, so ordinary signal exits are never called timeouts.
         remote = replace(proc, timeout_s=proc.timeout_s + self.HTTP_SLACK_S)
-        body = command_body(remote, background=False)
+        body = command_body(remote, background=False, identity=self._identity, busybox=self.busybox)
         sent = asyncio.Event()
         work = asyncio.create_task(
             self._stream_command(
@@ -313,7 +352,7 @@ class Execd:
 
     async def start_process(self, proc: ProcessSpec, *, attempt: ExecAttempt | None = None) -> str:
         attempt = attempt if attempt is not None else ExecAttempt()
-        body = command_body(proc, background=True)
+        body = command_body(proc, background=True, identity=self._identity, busybox=self.busybox)
         try:
             text = await self._stream_command(body, deadline_s=self.HTTP_SLACK_S, attempt=attempt)
             for event in parse_events(text):
@@ -408,8 +447,9 @@ class Execd:
 
         These mounted system files can fail the download transport despite being readable in
         the sandbox. Route them explicitly, never retry an authorization/download failure via
-        exec. Both paths use this instance's authenticated client and the existing root file
-        service identity. Base64 also stays exact where fold_exec does not: non-UTF-8 bytes
+        exec. Both paths use this instance's authenticated client: the download runs as the
+        sandbox's default identity, the exec as the instance's image user (both files are
+        world-readable). Base64 also stays exact where fold_exec does not: non-UTF-8 bytes
         would arrive as U+FFFD through the command stream.
         """
         if path in SYSTEM_FILES:
@@ -421,6 +461,7 @@ class Execd:
             argv=(BUSYBOX, "base64", path),
             uid=0,
             gid=0,
+            as_image_user=True,
             cwd="/",
             env={},
             timeout_s=_SYSTEM_FILE_TIMEOUT_S,
@@ -471,14 +512,31 @@ class Execd:
                 self._gate.release()
 
 
-def command_body(proc: ProcessSpec, *, background: bool) -> dict[str, Any]:
+def command_body(
+    proc: ProcessSpec,
+    *,
+    background: bool,
+    identity: tuple[int, int] | None = (0, 0),
+    busybox: str = BUSYBOX,
+) -> dict[str, Any]:
     """`RunCommandRequest`: the command holds only variable names, values go in `envs`; timeout is in ms.
 
-    The wrapped command is sent as `argv`.
+    The wrapped command is sent as `argv`, through the instance's BusyBox at `busybox` (argv's own leading
+    `BUSYBOX` is that path too). `identity` is the instance's image user, which `as_image_user` runs as.
     """
     check_env_keys(proc.env)
-    argv = wrap_argv(proc.argv, list(proc.env), redirections(proc))
-    body: dict[str, Any] = {"cwd": proc.cwd, "background": background, "uid": proc.uid, "gid": proc.gid, "argv": argv}
+    argv = proc.argv
+    if argv and argv[0] == BUSYBOX:
+        argv = (busybox, *argv[1:])
+    wrapped = wrap_argv(argv, list(proc.env), redirections(proc), busybox=busybox)
+    uid, gid = proc.uid, proc.gid
+    if proc.as_image_user:
+        if identity is None:
+            raise FlotillaError(
+                "the instance's image user is not known yet", category=ErrorCategory.INVALID, retryable=False
+            )
+        uid, gid = identity
+    body: dict[str, Any] = {"cwd": proc.cwd, "background": background, "uid": uid, "gid": gid, "argv": wrapped}
     if proc.env:
         aliases = env_aliases(list(proc.env))
         body["envs"] = {aliases[key]: value for key, value in proc.env.items()}

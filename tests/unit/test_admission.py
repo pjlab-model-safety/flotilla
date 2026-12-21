@@ -53,6 +53,39 @@ def test_network_none_units_and_internal_networks_need_nothing_extra(caps: Capab
     assert plan_project(internal).external_units == frozenset()
 
 
+def _non_root_errors(project: Any, caps: Capabilities, **more: Any) -> list[str]:
+    return list(admission_errors(plan_project(project, user="1000:1000"), replace(caps, **more)))
+
+
+def test_a_non_root_image_needs_backend_support(caps: Capabilities) -> None:
+    assert _non_root_errors(_project({}), caps) == [
+        "main: deployment requires a root image, but image USER is '1000:1000'"
+    ]
+
+
+def test_a_non_root_image_needing_no_name_needs_no_hosts_write(caps: Capabilities) -> None:
+    """A lone instance resolves nothing: no network shared with a peer, no `extra_hosts`."""
+    capable = {"non_root_image_user": True, "non_root_hosts": False}
+    assert not _non_root_errors(_project({}), caps, **capable)
+    assert not _non_root_errors(_project({"init": {"image": "i", "network_mode": "none"}}), caps, **capable)
+
+
+def test_a_non_root_image_needing_a_name_is_refused_where_hosts_cannot_be_written(caps: Capabilities) -> None:
+    """Each member of a shared network, and a service with `extra_hosts`, gets names from its hosts file."""
+    linked = _project({"db": {"image": "pg"}})
+    assert not _non_root_errors(linked, caps, non_root_image_user=True)
+    assert _non_root_errors(linked, caps, non_root_image_user=True, non_root_hosts=False) == [
+        "db: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), which db needs for db, main",
+        "main: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), "
+        "which main needs for db, main",
+    ]
+    extra = _project({"main": {"image": "m", "command": list(KEEPALIVE), "extra_hosts": {"license": "10.9.9.9"}}})
+    assert not _non_root_errors(extra, caps, non_root_image_user=True)
+    assert _non_root_errors(extra, caps, non_root_image_user=True, non_root_hosts=False) == [
+        "main: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), which main needs for license"
+    ]
+
+
 def test_too_many_members(caps: Capabilities) -> None:
     services = {f"s{i}": {"image": "x"} for i in range(10)}
     assert _errors(_project(services), caps)  # 10 + main = 11 > 10

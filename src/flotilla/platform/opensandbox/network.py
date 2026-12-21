@@ -146,9 +146,10 @@ class Network(_State):
         """Peers are allowed in each member's policy, then names go into each `/etc/hosts`.
 
         A lone instance looks nothing up: its hosts are written only for `extra_hosts`, so a deployment with no
-        internal address per sandbox still runs it.
+                internal address per sandbox still runs it. An instance with no name to resolve (`Topology.needs_hosts`)
+                gets no hosts write, so an image whose USER is not root is left alone as long as it needs none.
         """
-        addresses = await self._addresses_of(members) if len(members) > 1 else {}
+        addresses = await self._addresses_of(members) if topology.linked() else {}
         if topology.linked():
             if self._settings.link == "sandbox":
                 targets = {name: handle.iid for name, handle in members.items()}
@@ -161,7 +162,7 @@ class Network(_State):
         writes = [
             self._write_hosts(name, handle, hosts.entries(topology, name, addresses))
             for name, handle in sorted(members.items())
-            if len(members) > 1 or name in topology.extra_hosts
+            if topology.needs_hosts(name)
         ]
         await asyncio.gather(*writes)
 

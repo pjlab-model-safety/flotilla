@@ -58,6 +58,25 @@ class Upload:
     target: str
 
 
+#: Image `USER` values that run an image as root.
+ROOT_USERS = frozenset({"", "0", "0:0", "root", "root:root"})
+
+
+def image_identity(image_user: str | None) -> tuple[int, int] | None:
+    """The identity a sandbox of this image gives its own agent (the platform's exec daemon): the image USER.
+
+    Root forms are (0, 0). A numeric `uid[:gid]` is that identity, gid 0 when the image names none (how Docker
+    runs it). A name is None: it is only known inside the image's own `/etc/passwd`, which the backend reads once
+    the instance exists.
+    """
+    if image_user is None or image_user in ROOT_USERS:
+        return 0, 0
+    user, _, group = image_user.partition(":")
+    if user.isdigit() and (not group or group.isdigit()):
+        return int(user), int(group or 0)
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class Unit(Sandbox):
     """One sandbox: a Compose service (or one replica).

@@ -32,6 +32,7 @@ from flotilla.compose.scan import scan
 from flotilla.compose.task import HarborTask
 from flotilla.models.filesystem import unsized_tmpfs_bytes
 from flotilla.models.plan import (
+    ROOT_USERS,
     Dependency,
     ExecContext,
     Healthcheck,
@@ -42,10 +43,6 @@ from flotilla.models.plan import (
     Upload,
 )
 from flotilla.models.platform import Resources, SharedVolume, cpu, memory
-
-#: Image `USER` / Compose `user` values that mean root. Docker resolves `USER` by name inside the
-#: image, so the string and numeric spellings are the same identity and neither needs a lookup.
-ROOT_USERS = frozenset({"", "0", "0:0", "root", "root:root"})
 
 
 class PlanError(ValueError):
@@ -219,10 +216,12 @@ def _meta(service: str, svc: Service, configs: ImageConfigSource) -> tuple[str, 
     """The service's image pinned to a digest, plus that image's own `Entrypoint` / `Cmd` /
     `WorkingDir` and the identity to run as.
 
-    Compose `user` sets the process identity; admission still needs the image USER. A named identity is refused
-    rather than resolved: resolving it meant creating a container from the image and reading its
-    `/etc/passwd`, which made planning a task require a Docker daemon and a full image pull for
-    two numbers. A task that needs a specific identity writes it numerically.
+    Compose `user` sets the process identity; admission still needs the image USER. A named process identity
+    is refused rather than resolved: resolving it meant creating a container from the image and reading its
+    `/etc/passwd`, which made planning a task require a Docker daemon and a full image pull for two numbers.
+    A task that needs a specific identity writes it numerically. The image USER itself is passed on as declared:
+    a backend that runs its own commands as that user (`non_root_image_user`) resolves a name once the
+    instance exists.
     """
     if svc.image is None:
         raise PlanError(f"service {service} declares no image")

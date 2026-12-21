@@ -43,7 +43,7 @@ from flotilla.platform.base import (
     Topology,
 )
 from flotilla.platform.opensandbox import OpenSandboxPlatform, StorageSettings, build
-from flotilla.platform.opensandbox.base import EXECD_TOKEN_HEADER, MANAGED_CREATE_FIELDS
+from flotilla.platform.opensandbox.base import EXECD_TOKEN_HEADER, MANAGED_CREATE_FIELDS, USER_BUSYBOX
 from flotilla.platform.opensandbox.execd import BUSYBOX
 from flotilla.platform.opensandbox.filesystem import SHM_SIZE_EXTENSION, UPSTREAM_FILESYSTEM, FilesystemSettings
 from flotilla.platform.opensandbox.network import NetworkSettings
@@ -1575,6 +1575,133 @@ async def test_a_service_instance_gets_busybox_before_its_first_command_and_its_
     await clock.run(platform.start(handle))
     assert bodies[-1].get("background") and "serve" in json.dumps(bodies[-1])
     assert await clock.run(platform.state(handle)) == MainState("running")
+
+
+class _NonRoot:
+    """A platform over one instance (`sb-1`) that answers every execd request and records what came: (method,
+    path) pairs, command bodies, the directories made and the paths of `/files/download`. `tables` are served by
+    path; a foreground command answers one `stat` line, so `FileRoot.stat` parses."""
+
+    def __init__(self, clock: ManualClock, caps: Capabilities, tables: dict[str, bytes] | None = None) -> None:
+        self.requests: list[tuple[str, str]] = []
+        self.bodies: list[dict[str, Any]] = []
+        self.downloads: list[str] = []
+        self.dirs: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/v1/sandboxes/sb-1/proxy/44772")
+            self.requests.append((request.method, path))
+            if path == "/ready":
+                return httpx.Response(200)
+            if path.endswith("/directories"):
+                self.dirs.append(next(iter(json.loads(request.content))))
+                return httpx.Response(200, json={})
+            if path == "/files/download":
+                self.downloads.append(request.url.params["path"])
+                return httpx.Response(200, content=(tables or {})[request.url.params["path"]])
+            if path == "/command" and request.method == "POST":
+                body = json.loads(request.content)
+                self.bodies.append(body)
+                events = '{"type":"init","text":"c"}\n\n'
+                if not body.get("background"):
+                    events += '{"type":"stdout","text":"755 1000 0 4096 directory\\n"}\n\n'
+                done = '{"type":"execution_complete"}\n\n'
+                return httpx.Response(200, content=(events + done).encode())
+            return httpx.Response(200, json={})
+
+        def create(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/sandboxes" and request.method == "POST":
+                return httpx.Response(200, json={"id": "sb-1"})
+            return handler(request)
+
+        self.platform = _platform(create, clock, caps=caps)
+
+    @property
+    def files(self) -> list[str]:
+        """The file requests made, in order."""
+        return [path for method, path in self.requests if path.endswith(("/directories", "/files/upload"))]
+
+
+def _true(uid: int, gid: int) -> ProcessSpec:
+    return ProcessSpec(argv=("true",), uid=uid, gid=gid, cwd="/", env={}, timeout_s=5.0)
+
+
+@pytest.mark.asyncio
+async def test_a_non_root_image_runs_flotillas_own_work_as_its_image_user(
+    clock: ManualClock, caps: Capabilities
+) -> None:
+    """USER is numeric: BusyBox goes under /tmp as that user (gid 0 when the image names none), management
+    commands run as it whatever owner they asked for, file writes are made as it, and the main process keeps
+    its Compose user."""
+    seen = _NonRoot(clock, caps)
+    platform = seen.platform
+    main = MainProcess(("serve",), 1000, 1000, "/app", {})
+    spec = dataclasses.replace(_spec("web"), entrypoint=(), main=main, non_root_image_user="1000")
+    handle = await clock.run(platform.create(spec))
+    assert await clock.run(platform.files(handle).stat("app")) is not None  # asks for root
+    assert seen.files == ["/v1/filesystem/1000/0/directories", "/v1/filesystem/1000/0/files/upload"]
+    assert seen.bodies[-1]["argv"][0] == USER_BUSYBOX
+    assert (seen.bodies[-1]["uid"], seen.bodies[-1]["gid"]) == (1000, 0)
+    await clock.run(platform.exec(handle, _true(1000, 1000)))
+    assert seen.bodies[-1]["argv"][0] == USER_BUSYBOX
+    assert (seen.bodies[-1]["uid"], seen.bodies[-1]["gid"]) == (1000, 1000)
+    await clock.run(platform.write_file(handle, "/tmp/x", b"d", mode=0o644, uid=1000, gid=1000))
+    assert seen.requests[-1] == ("POST", "/v1/filesystem/1000/0/files/upload")
+    await clock.run(platform.make_dir(handle, "/tmp/y", mode=0o755, uid=0, gid=0))
+    assert seen.requests[-1] == ("POST", "/v1/filesystem/1000/0/directories")
+    await clock.run(platform.start(handle))
+    mkdir, serve = seen.bodies[-2:]
+    assert (mkdir["uid"], mkdir["gid"]) == (1000, 0)  # the working directory is made as the image user
+    assert serve.get("background") and (serve["uid"], serve["gid"]) == (1000, 1000)
+    assert seen.files[2:] == ["/v1/filesystem/1000/0/files/upload", "/v1/filesystem/1000/0/directories"]  # BusyBox once
+    assert seen.dirs[:1] == ["/tmp/.flotilla/bin"]
+
+
+@pytest.mark.asyncio
+async def test_a_non_root_read_only_image_keeps_busybox_on_the_framework_tmpfs(
+    clock: ManualClock, caps: Capabilities
+) -> None:
+    """A read-only root has no writable /tmp; the framework's own tmpfs at /.flotilla is world-writable."""
+    seen = _NonRoot(clock, caps)
+    spec = dataclasses.replace(_spec("web"), entrypoint=(), non_root_image_user="1000", readonly_rootfs=True)
+    handle = await clock.run(seen.platform.create(spec))
+    await clock.run(seen.platform.exec(handle, _true(1000, 0)))
+    assert seen.dirs[:1] == ["/.flotilla/bin"] and seen.bodies[-1]["argv"][0] == BUSYBOX
+
+
+@pytest.mark.asyncio
+async def test_a_named_image_user_is_read_from_the_image_once_execd_answers(
+    clock: ManualClock, caps: Capabilities
+) -> None:
+    """A name is resolved from the image's own /etc/passwd (and /etc/group for `user:group`) the first time
+    execd answers, and kept: the tables are downloaded once, and everything flotilla runs takes that identity."""
+    seen = _NonRoot(
+        clock,
+        caps,
+        tables={
+            "/etc/passwd": b"root:x:0:0:root:/root:/bin/sh\nappuser:x:1000:1000::/home/appuser:/bin/sh\n",
+            "/etc/group": b"appgroup:x:1001:\n",
+        },
+    )
+    spec = dataclasses.replace(_spec("web"), entrypoint=(), non_root_image_user="appuser:appgroup")
+    handle = await clock.run(seen.platform.create(spec))
+    await clock.run(seen.platform.exec(handle, _true(1000, 1001)))
+    await clock.run(seen.platform.exec(handle, _true(1000, 1001)))
+    assert seen.downloads == ["/etc/passwd", "/etc/group"]
+    assert seen.files == ["/v1/filesystem/1000/1001/directories", "/v1/filesystem/1000/1001/files/upload"]
+    assert seen.bodies[0]["argv"][0] == USER_BUSYBOX
+    assert (seen.bodies[0]["uid"], seen.bodies[0]["gid"]) == (1000, 1001)
+
+
+@pytest.mark.asyncio
+async def test_a_named_image_user_missing_from_the_image_is_invalid(clock: ManualClock, caps: Capabilities) -> None:
+    """Docker refuses to start a container whose USER has no passwd entry; so does the first command here."""
+    seen = _NonRoot(clock, caps, tables={"/etc/passwd": b"root:x:0:0:root:/root:/bin/sh\n"})
+    spec = dataclasses.replace(_spec("web"), entrypoint=(), non_root_image_user="appuser")
+    handle = await clock.run(seen.platform.create(spec))
+    with pytest.raises(FlotillaError, match="image USER user 'appuser' is not in the image's /etc/passwd") as exc:
+        await clock.run(seen.platform.exec(handle, _true(1000, 1000)))
+    assert exc.value.category is ErrorCategory.INVALID and not seen.files
 
 
 # ───────────────────────────── start: volumes writable by their writers ─────────────────────────────

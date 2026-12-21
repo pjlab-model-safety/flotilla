@@ -261,6 +261,7 @@ class Trial:
             tmpfs_mounts=(*u.tmpfs_mounts, *volumes.framework_tmpfs(u, self._platform.caps.max_transfer_bytes)),
             shm_size_bytes=u.shm_size_bytes,
             group=self._group if unit in self._grouped else None,
+            non_root_image_user=u.non_root_image_user,
         )
 
     def _labels(self, unit: str) -> dict[str, str]:
