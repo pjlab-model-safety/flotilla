@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from flotilla.models.plan import image_identity
 from flotilla.platform.base import (
     Clock,
     ErrorCategory,
@@ -23,6 +24,7 @@ from flotilla.platform.base import (
 from flotilla.platform.opensandbox.base import (
     DEVICE_EXTENSIONS,
     EXECD_TOKEN_ENV,
+    USER_BUSYBOX,
     _filesystem_matches,
     _label_key,
     _State,
@@ -34,6 +36,7 @@ from flotilla.platform.opensandbox.main import PLACEHOLDER_ENTRYPOINT
 from flotilla.platform.opensandbox.network import compile_policy
 from flotilla.platform.opensandbox.privileged import privileged_runtime, requested_security
 from flotilla.platform.opensandbox.storage import compile_volumes
+from flotilla.platform.toolkit import BUSYBOX
 
 PAGE_SIZE = 100  # 10-api-usage.md §4 (batch filtering / pagination): the maximum pageSize
 MESSAGE_LIMIT = 500  # platform diagnostics are kept to one bounded line in error messages
@@ -227,6 +230,9 @@ class Lifecycle(_State):
             mounts=spec.mounts,
             privileged=privileged_runtime(spec),
             declared=self._declares_ownership(spec),
+            image_user=spec.non_root_image_user,
+            identity=image_identity(spec.non_root_image_user),
+            busybox=USER_BUSYBOX if spec.non_root_image_user is not None and not spec.readonly_rootfs else BUSYBOX,
         )
         body = self._create_body(spec, unit.token)
         body["metadata"] = {**spec.labels, "flotilla/create-id": secrets.token_hex(8)}
