@@ -93,6 +93,12 @@ class Service:
             )
         )
 
+    async def restart(self) -> None:
+        """Stop everything in this service's instance and start its main process again, waiting for its healthcheck
+        as at first start: what the service, its scripts or an Actor started does not survive it. A stop of unknown
+        outcome gives the environment up."""
+        await self._env._client._call(lambda manager: manager.restart(self._env.id, self.name), settle_cancel=True)
+
     async def exec(
         self,
         argv: Sequence[str],

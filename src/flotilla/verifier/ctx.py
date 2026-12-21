@@ -156,6 +156,13 @@ class ServiceContext:
             ctx._write_manifest()
             return None if status == "failed" else target
 
+    async def restart(self) -> None:
+        """setup, verify: stop everything in this service's instance and start its main process again, waiting for
+        its healthcheck as at first start; nothing a script or an Actor started survives it."""
+        if self._ctx._phase == "collect":
+            raise RuntimeError("restart is not available in collect")
+        await _observe(self._service.restart())
+
     async def stop(self) -> None:
         if self._ctx._phase != "collect" or self._ctx.environment_mode != "separate":
             raise RuntimeError("stop is only available in separate collect")

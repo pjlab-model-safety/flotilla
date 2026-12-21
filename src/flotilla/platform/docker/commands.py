@@ -37,7 +37,7 @@ from flotilla.platform.base import (
 )
 from flotilla.platform.docker.api import Demux, DockerApi, container_path, single_member
 from flotilla.platform.pacing import Gated
-from flotilla.platform.toolkit import BUSYBOX, check_env_keys, env_aliases, redirections, wrap_argv
+from flotilla.platform.toolkit import BUSYBOX, check_env_keys, env_aliases, redirections, signal_name, wrap_argv
 
 RUN_DIR = "/.flotilla/run"  # sticky and world-writable like /tmp: every identity writes its own pid and output
 ROOT_PATH = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
@@ -64,12 +64,6 @@ class CommandId:
         if len(parts) != 4 or not all(part.isalnum() for part in parts) or not all(p.isdigit() for p in parts[2:]):
             return None
         return cls(parts[0], parts[1], int(parts[2]), int(parts[3]))
-
-
-def signal_name(signal: str) -> str:
-    """`SIGTERM`, `TERM` or `15` as BusyBox `kill` takes it."""
-    name = signal.strip().upper()
-    return name[3:] if name.startswith("SIG") else name
 
 
 async def within[T](clock: Clock, seconds: float, work: Awaitable[T]) -> T:

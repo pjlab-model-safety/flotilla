@@ -44,6 +44,15 @@ concurrency = 16
 rate = 500.0
 concurrency = 64
 
+# [registry]
+# Registry host -> environment variable holding `username:password` for it, and a directory to keep image
+# configs between runs.
+# credential_envs = { "registry.example.com" = "FLOTILLA_REGISTRY_EXAMPLE" }
+# config_cache = "/var/cache/flotilla/image-configs"
+# Environment names taken out of every image's ENV before the task's Compose environment is merged over it:
+# what this registry's images carry that a sandbox must not see, such as a proxy a build baked in.
+# image_env_dropped = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY"]
+
 [storage]
 volumes = "host"
 # Must be an allowed host path backed by shared storage on all worker nodes.

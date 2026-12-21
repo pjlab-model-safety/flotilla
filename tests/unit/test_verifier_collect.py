@@ -186,6 +186,18 @@ async def test_stop_only_terminates_in_separate_collect(
         warehouse.service.terminate.assert_not_awaited()
 
 
+@pytest.mark.parametrize("phase", ["setup", "collect", "verify"])
+async def test_restart_is_for_setup_and_verify(warehouse: Warehouse, phase: Phase) -> None:
+    desk = warehouse.context(phase).service("packing-desk")
+    if phase == "collect":
+        with pytest.raises(RuntimeError):
+            await desk.restart()
+        warehouse.service.restart.assert_not_awaited()
+    else:
+        await desk.restart()
+        warehouse.service.restart.assert_awaited_once()
+
+
 @pytest.mark.parametrize("name", ["../outside", "aisle/outside", "manifest.json"])
 async def test_save_rejects_escape_and_reserved_manifest(warehouse: Warehouse, name: str) -> None:
     (warehouse.artifacts / "aisle").symlink_to(warehouse.shelf, target_is_directory=True)

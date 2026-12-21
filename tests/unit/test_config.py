@@ -77,6 +77,24 @@ def test_group_extension_is_optional() -> None:
     assert PlatformConfig.from_mapping(data).opensandbox_settings().group_extension == "sandboxGroup"
 
 
+def test_dropped_image_env_names_are_deduplicated_and_survive_the_file(tmp_path: Path) -> None:
+    from flotilla.testing.config import toml_file
+
+    assert config().registry.image_env_dropped == ()
+    spec = config(registry={"image_env_dropped": ["http_proxy", "HTTPS_PROXY", "http_proxy"]})
+    assert spec.registry.image_env_dropped == ("http_proxy", "HTTPS_PROXY")
+    reloaded = PlatformConfig.from_toml(toml_file(spec, tmp_path / "platform.toml"))
+    assert reloaded.registry.image_env_dropped == ("http_proxy", "HTTPS_PROXY")
+
+
+@pytest.mark.parametrize("names", [["http_proxy=http://proxy"], [""], ["a", "b=c"]])
+def test_dropped_image_env_entries_are_names_alone(names: list[str]) -> None:
+    """An entry with `=` is a value slipped into the list; the error names the field, never the entry."""
+    with pytest.raises(ValidationError) as refused:
+        config(registry={"image_env_dropped": names})
+    assert "http://proxy" not in str(refused.value) and "b=c" not in str(refused.value)
+
+
 def test_volume_ownership_names_instance_classes() -> None:
     assert config().opensandbox_settings().volume_ownership == ()
     data = config_data()
