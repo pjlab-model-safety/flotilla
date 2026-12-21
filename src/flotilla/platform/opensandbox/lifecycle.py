@@ -323,7 +323,8 @@ class Lifecycle(_State):
             self._ready.clear()
 
     def _create_body(self, spec: InstanceSpec, token: str) -> dict[str, Any]:
-        """Create request: `env` holds only the execd token (workload env per exec); always has `networkPolicy`."""
+        """Create request: `env` holds the execd token and the image ENV names the deployment blanks (workload env per
+        exec); always has `networkPolicy`."""
         extensions = dict(self._extensions)
         if privileged_runtime(spec):
             extensions.update(self._privileged_extensions)
@@ -343,7 +344,7 @@ class Lifecycle(_State):
             "resourceRequests": dict(resources),
             "volumes": compile_volumes(spec.mounts, self._storage, self._inputs, ownership=ownership),
             "networkPolicy": compile_policy(spec.external, [], self._settings),
-            "env": {EXECD_TOKEN_ENV: token},
+            "env": {**self._blank_env, EXECD_TOKEN_ENV: token},
             **self._filesystem.compile(spec),
         }
         if extensions:

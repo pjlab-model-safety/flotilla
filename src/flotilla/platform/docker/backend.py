@@ -90,4 +90,5 @@ class DockerBackend:
             pacing=pacing,
             output_limit=cfg.runtime.exec_output_limit_bytes,
             confirm_timeout_s=cfg.runtime.cancel_confirm_timeout_s,
+            image_env_dropped=cfg.registry.image_env_dropped,
         )

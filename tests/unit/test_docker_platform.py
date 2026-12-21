@@ -39,7 +39,8 @@ from flotilla.platform.base import (
 from flotilla.platform.docker import DockerPlatform, LocalImages, build
 from flotilla.platform.docker.images import LocalImageError
 from flotilla.platform.docker.network import NETWORK_LABEL
-from flotilla.platform.toolkit import BUSYBOX
+from flotilla.platform.toolkit import BUSYBOX, SPARE_NONE
+from flotilla.platform.toolkit.processes import CLEAR_PROCESSES
 from flotilla.testing.platform import ManualClock
 
 Route = Callable[[httpx.Request], httpx.Response]
@@ -123,7 +124,7 @@ class FakeDocker:
         return [f"{r.method} {r.url.path.removeprefix('/v1.44')}" for r in self.requests]
 
 
-def platform_on(fake: FakeDocker, clock: Any = None) -> DockerPlatform:
+def platform_on(fake: FakeDocker, clock: Any = None, **build_kwargs: Any) -> DockerPlatform:
     cfg = docker_config()
     return build(
         socket="/run/docker.sock",
@@ -132,6 +133,7 @@ def platform_on(fake: FakeDocker, clock: Any = None) -> DockerPlatform:
         roots={"work": "/srv/shared", "layers": "/srv/layers"},
         confirm_timeout_s=2.0,
         transport=httpx.MockTransport(fake),
+        **build_kwargs,
     )
 
 
@@ -256,6 +258,14 @@ def archive_file(data: bytes, name: str) -> bytes:
         stream = archive.extractfile(name)
         assert stream is not None
         return stream.read()
+
+
+@pytest.mark.asyncio
+async def test_create_blanks_the_dropped_image_env_on_the_container() -> None:
+    """The names the deployment drops are set empty on the container itself, so its own process carries no value."""
+    fake = FakeDocker()
+    await platform_on(fake, image_env_dropped=("http_proxy", "HTTPS_PROXY")).create(spec())
+    assert json.loads(fake.requests[0].content)["Env"] == ["http_proxy=", "HTTPS_PROXY="]
 
 
 @pytest.mark.asyncio
@@ -469,6 +479,8 @@ async def test_background_commands_report_status_output_and_lost_records() -> No
 
 @pytest.mark.asyncio
 async def test_the_main_process_starts_after_its_volumes_are_granted_and_stops_with_its_signal() -> None:
+    """`stop` ends every process in the container but the placeholder: one plain command as root through the
+    instance's BusyBox, the service's signal first and `KILL` after its grace period."""
     fake = FakeDocker()
     clock = ManualClock()
     platform = platform_on(fake, clock)
@@ -491,14 +503,16 @@ async def test_the_main_process_starts_after_its_volumes_are_granted_and_stops_w
         cmd = fake.exec_bodies[index]["Cmd"]
         if cmd[-1] == "serve":
             return httpx.Response(200, json={"Running": alive["main"], "ExitCode": None if alive["main"] else 130})
-        if cmd[1] == "pkill":
+        if cmd[4:5] == [BUSYBOX]:  # the stop's clear, whose `$0` is the instance's BusyBox
             alive["main"] = False
         return httpx.Response(200, json={"Running": False, "ExitCode": 1 if cmd[1] == "pgrep" else 0})
 
     fake.on("GET", r"/exec/\w+/json", inspect)
-    fake.on("GET", r"/containers/\w+/archive", _pid_route(b"77"))
     await clock.run(platform.stop(handle))
-    assert [b["Cmd"][1:3] for b in fake.exec_bodies if b["Cmd"][1] == "pkill"] == [["pkill", "-INT"]]
+    [clear] = [b for b in fake.exec_bodies if b["Cmd"][4:5] == [BUSYBOX]]
+    assert clear["User"] == "0:0" and "Privileged" not in clear
+    assert clear["Cmd"][:4] == [BUSYBOX, "sh", "-c", CLEAR_PROCESSES]
+    assert clear["Cmd"][4:] == [BUSYBOX, "5", "INT", SPARE_NONE, "0.2", "50"]  # 1 s of grace is five sweeps
     assert await platform.state(handle) == MainState("exited", 130)
 
 

@@ -80,6 +80,19 @@ class Registry(_Model):
     #: Where to keep image configs between runs. A digest names one config forever, so entries
     #: never expire; without a path they live in memory for the life of the client only.
     config_cache: Path | None = None
+    #: Environment names taken out of every image's ENV before the task's Compose `environment` is merged
+    #: over it: what this registry's images carry that a sandbox must not see, such as the proxy a build
+    #: baked in. A name the task's Compose file or `env_file` sets is the task's own and stays. Every create
+    #: also sends the names empty, so the platform's own process in the sandbox carries no value for them.
+    image_env_dropped: tuple[str, ...] = ()
+
+    @field_validator("image_env_dropped")
+    @classmethod
+    def _env_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        """Each entry is an environment name alone (non-empty, no `=`); one listed twice is dropped once."""
+        if any(not name or "=" in name or "\0" in name for name in names):
+            raise ValueError("image_env_dropped entries are environment names alone: non-empty, without '='")
+        return tuple(dict.fromkeys(names))
 
     def credentials(self) -> dict[str, tuple[str, str]]:
         """Each host's credential, read from its environment variable; an unset one is skipped."""

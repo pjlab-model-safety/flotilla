@@ -183,7 +183,7 @@ never here: it is platform-dependent, kept in the plan, and checked before any s
 | `links` | `service` or `service:alias`. The alias is published on a network both services are on; when they share none both join `default`. Unlike Docker, the alias is visible to every member of that network, not only the service that declared the link |
 | `volumes_from` | `service` or `service:ro`. The donor's declared mounts are added to this service, with `:ro` folded into each one's read-only flag. It does not follow the donor's own `volumes_from`, and a target this service already mounts is a conflict, rejected rather than silently replaced. `container:` is rejected |
 | `cpus`, `mem_limit`, `deploy.resources.limits.{cpus,memory}` | Supported; if both forms are given they must agree. Memory units are binary (`g` = GiB) |
-| `stop_signal`, `stop_grace_period` | Supported: stopping a service (separate-mode collect) sends the signal and waits out the grace period. A backend without `stop_signal` stops it its own way within the grace period (OpenSandbox: execd's interrupt) |
+| `stop_signal`, `stop_grace_period` | Supported: stopping a service (its `restart` from `setup.py` or `verify.py`, and its deletion) sends the signal to everything in the instance but the platform's own processes, and kills after the grace period |
 | `init`, `labels`, `logging`, `pull_policy` | Equivalent (recorded only) |
 | `cap_drop`, `cap_add` | Capability names, with or without `CAP_`; `ALL` only in `cap_drop`. Each is platform-dependent (security capabilities `cap_drop`, `cap_add`): a deployment that cannot apply one refuses the task, because ignoring a drop would let an exploit that should fail succeed and grade as solved. A drop that removes a capability the backend's file operations need (OpenSandbox: `SETUID`/`SETGID`; Docker: `CHOWN`/`DAC_OVERRIDE`/`FOWNER`) makes admission refuse a task that uploads files as a non-root user |
 | `security_opt` | `no-new-privileges` (`:` or `=`, optional `true`/`false`) and `seccomp=unconfined` (warning: syscall filtering off inside the sandbox). Anything else (`apparmor=`, `label=`, seccomp profile files) is rejected. Platform-dependent (security capabilities `no_new_privileges`, `seccomp`) |
@@ -426,6 +426,19 @@ Facts a request cannot discover, where a wrong value refuses nothing and misbeha
 |---|---|---|
 | `scratch_dir` | `"/tmp"` | Scratch directory inside a sandbox for directory transfers (`upload_dir`, `download_dir`), which pack a tar archive. A read-only-root sandbox uses its `/.flotilla` tmpfs instead |
 
+### `[registry]` (optional)
+
+Read-only registry access, for the image configs the platform does not read itself. No credential goes in the file:
+a deployment file travels with a recipe, and a registry password must not. The OpenSandbox backend reads image
+configs from the registry (`credential_envs`, `config_cache`); the Docker backend reads them from the daemon.
+`image_env_dropped` applies with either backend.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `credential_envs` | `{}` | Registry host → name of the environment variable holding `username:password` for it, read when a client is constructed and used only to obtain a token. A host not listed is read without credentials, where the registry allows that |
+| `config_cache` | unset | Directory holding image configs between runs. A digest names one config forever, so entries never expire; unset keeps them in memory for the life of the client |
+| `image_env_dropped` | `[]` | Environment names taken out of every image's ENV before the task's Compose `environment` and `env_file` are merged over it: what this registry's images carry that a sandbox must not see, such as a proxy a build baked in. An entry is a name alone, without `=`; a name the task's Compose file or `env_file` sets is the task's own and stays. The processes the client starts get the planned environment and nothing else, and every create sends the names with empty values, so the platform's own process in the sandbox carries no value for them either |
+
 ## Client and harness API
 
 Public names are imported from `flotilla`. A client is one launch: it plans and runs tasks on one deployment and owns
@@ -576,6 +589,13 @@ A task's `tests/verify.py` (and, where the task declares them, `tests/setup.py`,
 
 A nonzero exit from a grading command is the task's own result. Raising `Infra` is infrastructure.
 
+The scripts reach the trial's services through `ctx.service(name)` (`ctx.actor(name)` in collect). On that handle,
+`await run(argv, timeout=None, user=None, env=None)` runs a command as `[verifier]`'s user and env by default, with
+the phase's remaining time as its timeout; `read_file`, `write_file` and `upload_dir` move files; `save` is collect's.
+In `setup.py` and `verify.py`, `await restart()` stops everything in the service's instance but the platform's own
+processes and starts the main process again, waiting for its healthcheck as at first start: nothing a script or an
+Actor started survives it. A stop that cannot be confirmed voids the environment (`ExecOutcomeUnknown`).
+
 ## SDK surface
 
 The stable import surface is `flotilla`, `flotilla.verifier`, `flotilla.flow.oracle` and `flotilla.testing`.
@@ -684,8 +704,10 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
   otherwise.
 - The sandbox entrypoint is the placeholder `sleep 2147483647` (a plain number: BusyBox before 1.30 rejects
   `infinity`), so every task image must provide `sleep`. The service's
-  main process is an execd background `start`; `state` reads execd's record; `stop` is execd's interrupt, confirmed
-  within `stop_grace_period` (execd takes no signal, so no `stop_signal` is declared).
+  main process is an execd background `start`; `state` reads execd's record. `stop` runs one command through the
+  instance's BusyBox that ends every process in the instance but PID 1, its own chain and the platform's own (the
+  exec daemon under `/opt/opensandbox`; the placeholder `sleep`, which the sandbox lives on), with `stop_signal`
+  first and `KILL` after `stop_grace_period`; a process that outlives the kill makes the stop unconfirmed.
 - The daemon runs as the image's `USER` and switches identity only with `SETUID`/`SETGID`, which a non-root image
   does not have. So in a root image Flotilla's own work (BusyBox, management commands, file writes) runs as root;
   in a non-root image all of it runs as the image user, the one identity the instance can take. A numeric `USER` is
@@ -701,7 +723,11 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
 - Only the command stream treats HTTP 409 `CONFLICT` as the deployment's explicit busy rejection (`CommandBusy`). Bare
   409s, other codes and conflicts on other routes keep their classification. File routes answer 500 for definite
   refusals with the reason in the message (`permission denied`, `already exists`, `is a directory`, `unknown user`,
-  `unknown group` → `INVALID`); anything else stays transient.
+  `unknown group`, and a target path holding `$NAME`, which the route resolves as a variable it does not have →
+  `INVALID`); anything else stays transient.
+- Uploads are idempotent and retried like reads: a repeated attempt carries the same bytes to the same path
+  (`O_TRUNC`), so a 503 (the platform's own `fork` failing, `resource temporarily unavailable`, under many requests at
+  once) or a lost response is sent again with the transport's backoff. Commands stay unretried.
 - The platform reports `Running` before the sandbox takes requests; first use of an instance waits up to 30 s for
   execd `GET /ready`, once per instance. Status reads, output reads and stop confirmation do not wait.
 - Requests go through `/v1/sandboxes/{id}/proxy/{port}`. A deleted sandbox gets plain-text `404 sandbox route not
@@ -810,10 +836,11 @@ image = "python:3.12-slim"        # any local image with sh, mkdir, rm, ls, chow
 - A task's images must already be in the daemon. Planning reads `GET /images/{name}/json` and pins the reference to
   the image ID (the digest of its config); nothing is pulled, and a missing image refuses the task at planning.
 - A container's own process is the placeholder (pinned BusyBox copied into `/.flotilla/bin/busybox` with the archive
-  API before start); `start` runs the main process as a background `docker exec`. `stop` sends the service's
-  `stop_signal` to the command's whole session and `KILL` after `stop_grace_period`, as the command's own identity.
+  API before start); `start` runs the main process as a background `docker exec`. `stop` runs one command through
+  that BusyBox that ends every process in the container but the placeholder, with the service's `stop_signal` first
+  and `KILL` after `stop_grace_period`; a process that outlives the kill makes the stop unconfirmed.
 - Every command runs through BusyBox with `env -i` and an explicit `uid:gid`/`cwd`; its session is recorded in
-  `/.flotilla/run`, and a timeout/cancel/stop signals it (`pkill -s`). A process that changed identity (`sudo`) cannot
+  `/.flotilla/run`, and a timeout or cancel signals it (`pkill -s`). A process that changed identity (`sudo`) cannot
   be signalled that way; its stop is unconfirmed and the environment is given up.
 - Docker has no TTL: the placeholder exits once the time in `/.flotilla/expires` passes, and the container
   (`AutoRemove`) is removed with it. `create`/`renew` write that file; the placeholder reads it every 30 s.

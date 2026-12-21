@@ -429,15 +429,18 @@ class Execd:
         )
 
     async def write_file(self, path: str, data: bytes, *, mode: int, uid: int, gid: int) -> None:
-        """Fixed-length multipart upload, overwriting with `O_TRUNC`. Not retried.
+        """Fixed-length multipart upload, overwriting with `O_TRUNC`. Idempotent: retried.
 
-        `/v1/filesystem/{uid}/{gid}/files/upload`: the route's identity writes the file with the requested mode.
+        `/v1/filesystem/{uid}/{gid}/files/upload`: the route's identity writes the file with the requested mode. A
+        repeated attempt carries the same bytes to the same path, so a transient refusal (the platform answers 503
+        when its own `fork` fails, `resource temporarily unavailable`, under many requests at once) or a lost
+        response is sent again with the transport's backoff.
         """
         content_type, body = await asyncio.to_thread(multipart_upload, path, data, mode)
         await self._http.request(
             "POST",
             f"{identity_prefix(uid, gid)}/files/upload",
-            idempotent=False,
+            idempotent=True,
             content=body,
             headers={"Content-Type": content_type},
         )

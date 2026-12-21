@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -202,6 +202,7 @@ def plan(platform: PlatformConfig, configs: ImageConfigSource, task: Path, confi
             mounts,
             config.default_resources,
             implicit_main=implicit_main,
+            image_env_dropped=platform.registry.image_env_dropped,
         )
 
     acting = group(TaskPaths(root).environment_dir, spec.environment, implicit_main=definition.harbor_form)
@@ -257,6 +258,7 @@ def _group(
     default_resources: EnvironmentResources,
     *,
     implicit_main: bool,
+    image_env_dropped: Collection[str],
 ) -> Group:
     """One environment's Compose input resolved into the trial `open` would run, with this run's choices folded
     in."""
@@ -275,7 +277,13 @@ def _group(
         raise Refused(f"environment: {exc}") from exc
     try:
         declared = {name: svc.resources for name, svc in task.project.services.items()}
-        trial = plan_task(task, definition.path, configs=configs, resources=default_resources.for_services(declared))
+        trial = plan_task(
+            task,
+            definition.path,
+            configs=configs,
+            resources=default_resources.for_services(declared),
+            image_env_dropped=image_env_dropped,
+        )
         known = set(trial.units)
         trial = with_options(
             trial, OpenOptions(external_mounts={name: value for name, value in mounts.items() if name in known})

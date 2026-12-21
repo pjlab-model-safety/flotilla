@@ -10,7 +10,7 @@ import pytest
 from flotilla import CleanupError, Flotilla
 from flotilla.config import PlatformConfig
 from flotilla.core import labels
-from flotilla.platform.base import ErrorCategory, FlotillaError
+from flotilla.platform.base import ErrorCategory, ExecOutcomeUnknown, FlotillaError
 from flotilla.registry import ImageConfigs
 from flotilla.runtime.client import Fleet
 from flotilla.runtime.manager import Manager
@@ -143,6 +143,46 @@ async def test_terminate_one_service_leaves_sidecar_available(
         with pytest.raises(FlotillaError, match="terminated"):
             await env.agent.exec(["true"])
         assert (await env.release()).clean
+
+
+@pytest.mark.asyncio
+async def test_restart_stops_the_instance_and_starts_its_main_process_again(
+    deployment: tuple[PlatformConfig, FakePlatform, SharedTree],
+) -> None:
+    cfg, platform, _ = deployment
+    plan = task()
+    plan = replace(plan, units={"main": replace(plan.units["main"], command=("serve",))})
+    async with Fleet(config=cfg) as fleet:
+        env = await open_fixture(fleet, RunRequest(plan, "restart"))
+        iid = (await env.info()).services[0].instance_id
+        [first] = platform.pids(iid)
+        logged = len(platform.log)
+        await env.agent.restart()
+        assert platform.log[logged:][:2] == [("stop", iid), ("start", iid)]
+        second = platform.main_pid(iid)
+        assert second is not None and second != first
+        assert (await env.agent.exec(["true"])).exit_code == 0
+        await env.check()
+        assert (await env.release()).clean
+
+
+@pytest.mark.asyncio
+async def test_restart_whose_stop_is_unconfirmed_gives_the_environment_up(
+    deployment: tuple[PlatformConfig, FakePlatform, SharedTree],
+) -> None:
+    cfg, platform, _ = deployment
+    plan = task()
+    plan = replace(plan, units={"main": replace(plan.units["main"], command=("serve",))})
+    async with Fleet(config=cfg) as fleet:
+        env = await open_fixture(fleet, RunRequest(plan, "restart-unknown"))
+        iid = (await env.info()).services[0].instance_id
+        platform.inject_fault("stop", ExecOutcomeUnknown("stop could not be confirmed"))
+        with pytest.raises(ExecOutcomeUnknown):
+            await env.agent.restart()
+        with pytest.raises(FlotillaError, match="released"):
+            await env.agent.exec(["true"])
+        assert platform.calls["start"] == 1  # first start only: nothing was restarted
+        assert iid not in platform.iids()
 
 
 @pytest.mark.asyncio

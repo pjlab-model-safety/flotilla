@@ -9,16 +9,31 @@ from __future__ import annotations
 
 import asyncio
 
-from flotilla.platform.base import ExecOutcomeUnknown, InstanceHandle, MainState, Platform, ProcessSpec, SharedVolume
-from flotilla.platform.clock import SystemClock
+from flotilla.platform.base import (
+    ErrorCategory,
+    ExecOutcomeUnknown,
+    FlotillaError,
+    InstanceHandle,
+    MainProcess,
+    MainState,
+    Platform,
+    ProcessSpec,
+    SharedVolume,
+)
 from flotilla.platform.opensandbox.base import _State, _Unit
-from flotilla.platform.toolkit import SandboxRoot, confirm_stopped
+from flotilla.platform.toolkit import STOP_MARGIN_S, SandboxRoot, clear_argv
 
 #: The sandbox's own process while the service's main process is not running: the image's `sleep`, the one tool the
 #: platform injects into images that ship no coreutils (it does not inject `tail`). A plain number rather than
 #: `infinity`: BusyBox before 1.30 (Alpine 3.9 and older) rejects the word and the sandbox exits 1 before any
 #: command can run.
 PLACEHOLDER_ENTRYPOINT = ("sleep", "2147483647")
+
+#: The platform's own processes in an instance, by command line: PID 1 and the exec daemon live under
+#: `/opt/opensandbox`, and the placeholder entrypoint the sandbox is created with is run by the platform as
+#: `/bin/sleep <ttl>` (through the image's coreutils shebang helper where `/bin/sleep` is one). bootstrap.sh waits
+#: for that process: once it ends, so does the sandbox.
+SPARED_PROCESSES = r"^/opt/opensandbox/|(^|/)sleep( (infinity|[0-9]+))?$"
 
 
 class MainProcesses(_State):
@@ -86,15 +101,29 @@ class MainProcesses(_State):
         return await (await self._execd_of(handle.iid, wait=False)).process_logs(pid, nbytes=nbytes)
 
     async def stop(self, handle: InstanceHandle) -> None:
-        """execd's interrupt, confirmed within the grace period. execd chooses the signal itself, so `stop_signal`
-        is not sent (`Capabilities.stop_signal` is False). A stop execd cannot confirm raises `ExecOutcomeUnknown`."""
-        main = (await self._unit_of(handle.iid)).main
+        """Ends everything in the instance but the platform's own processes (`SPARED_PROCESSES`), `stop_signal`
+        first and `KILL` once `stop_grace_s` has passed, as a container's stop ends them all: nothing the service,
+        its scripts or an Actor started outlives it, whatever session it moved to. A stop that cannot be confirmed
+        raises `ExecOutcomeUnknown`."""
+        unit = await self._unit_of(handle.iid)
+        main = unit.main or MainProcess(
+            (), 0, 0, "/", {}
+        )  # an instance without a command stops with Compose's defaults
+        platform: Platform = self  # type: ignore[assignment]  # the parts are one object (OpenSandboxPlatform)
+        root = SandboxRoot(platform, handle, "/", label=f"instance {handle.iid}", busybox=True)
         pid = self._main_pids.get(handle.iid)
-        if main is None or pid is None:
-            return
-        execd = await self._execd_of(handle.iid, wait=False)
-        stopped = await confirm_stopped(SystemClock(), pid, execd.interrupt, execd.process_status, main.stop_grace_s)
-        if not stopped:
-            raise ExecOutcomeUnknown(
-                f"main process {pid} could not be confirmed stopped within {main.stop_grace_s:.0f}s", command_id=pid
+        try:
+            result = await root.execute(
+                clear_argv(
+                    busybox=unit.busybox, signal=main.stop_signal, grace_s=main.stop_grace_s, own=SPARED_PROCESSES
+                ),
+                timeout_s=main.stop_grace_s + STOP_MARGIN_S,
+                check=False,
             )
+        except FlotillaError as exc:
+            if exc.category is ErrorCategory.NOT_FOUND:  # a deleted instance is stopped
+                raise
+            raise ExecOutcomeUnknown(f"stop could not be confirmed: {exc}", command_id=pid) from exc
+        if result.exit_code != 0 or result.timed_out:
+            detail = (result.stdout + result.stderr).decode(errors="replace").strip()[-300:] or "no answer"
+            raise ExecOutcomeUnknown(f"stop could not be confirmed: {detail}", command_id=pid)

@@ -62,7 +62,15 @@ def _safe_id(value: str | None) -> str:
 
 #: A 500 whose message names a definite refusal. The file routes report these as `RUNTIME_ERROR` with no code of
 #: their own, so the message text is the only signal; classifying them INVALID means the request is not retried.
-_DEFINITE_REFUSALS = ("permission denied", "already exists", "is a directory", "unknown user", "unknown group")
+#: The last is a target path holding `$NAME`: the route resolves such a name as a variable and refuses the path.
+_DEFINITE_REFUSALS = (
+    "permission denied",
+    "already exists",
+    "is a directory",
+    "unknown user",
+    "unknown group",
+    "undefined environment variable",
+)
 
 
 def map_status(status: int, code: str | None, message: str | None = None) -> tuple[ErrorCategory, bool]:
@@ -451,7 +459,7 @@ class Http:
                 retry_after = _retry_after(response)
             log.debug("%s %s failed (attempt %d): %s", method, path, attempt, error.category)
             # A 429 refused the request before any effect, so it retries even when the request is not
-            # idempotent (create, command, upload); only a transport error leaves the outcome unknown.
+            # idempotent (create, command); only a transport error leaves the outcome unknown.
             refused = error.category is ErrorCategory.RATE_LIMITED
             if not (idempotent or refused) or not _retryable(error.category) or attempt == policy.attempts:
                 raise error
