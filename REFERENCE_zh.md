@@ -383,6 +383,18 @@ env 文件值或变量名里的 `$` 无论是否加引号都拒绝。Flotilla �
 |---|---|---|
 | `scratch_dir` | `"/tmp"` | 沙盒内用于目录传输（`upload_dir`、`download_dir`）的临时目录，这些传输会打包 tar 归档。只读根的沙盒改用它的 `/.flotilla` tmpfs |
 
+### `[registry]`（可选）
+
+只读访问 registry，用来读平台自己不读的镜像配置。凭据不写进文件：部署文件跟着 recipe 走，registry 密码不能跟着走。
+OpenSandbox 后端从 registry 读镜像配置（`credential_envs`、`config_cache`），Docker 后端从 daemon 读；`image_env_dropped`
+对两种后端都生效。
+
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `credential_envs` | `{}` | registry 主机 → 存放该主机 `username:password` 的环境变量名，构造客户端时读取，只用来换 token。没列出的主机不带凭据读取，前提是 registry 允许 |
+| `config_cache` | 不设 | 在两次运行之间保存镜像配置的目录。一个 digest 永远对应一份配置，所以条目不过期；不设则只在客户端生命期内放在内存里 |
+| `image_env_dropped` | `[]` | 在任务的 Compose `environment` 和 `env_file` 合并进来之前，从每个镜像的 ENV 里去掉的环境变量名：这个 registry 的镜像带着、而沙盒不该看到的东西，比如构建时烤进去的代理。每项只是一个名字，不带 `=`；任务的 Compose 文件或 `env_file` 自己设置的名字是任务自己的，保留。客户端启动的进程只拿到规划出的环境；每次创建沙盒也把这些名字以空值发给平台，平台自己跑在沙盒里的进程也就不再带着它们的值 |
+
 ## 客户端与 harness API
 
 公开名字从 `flotilla` 导入。一个客户端就是一次 launch：它在一个部署上规划和运行任务，持有它创建的一切直到 `close`。

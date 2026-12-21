@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -60,6 +60,7 @@ class OpenSandboxPlatform(Lifecycle, MainProcesses, Execution, Files, Network):
         create_fields: Mapping[str, Any] | None = None,
         group_extension: str | None = None,
         volume_ownership: tuple[Literal["ordinary", "privileged"], ...] = (),
+        image_env_dropped: Collection[str] = (),
         create_timeout_s: float | None = None,
         close: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -98,6 +99,8 @@ class OpenSandboxPlatform(Lifecycle, MainProcesses, Execution, Files, Network):
         self._privileged_extensions = dict(privileged_extensions or {})
         self._group_extension = group_extension
         self._volume_ownership = volume_ownership
+        # Sent empty with every create, so the platform's own process in the sandbox does not carry them either.
+        self._blank_env = dict.fromkeys(image_env_dropped, "")
         self._create_timeout_s = create_timeout_s
         self._close = close
         self._units: dict[str, _Unit] = {}  # iid -> instance created by this process
@@ -129,6 +132,7 @@ def build(
     create_fields: Mapping[str, Any] | None = None,
     group_extension: str | None = None,
     volume_ownership: tuple[Literal["ordinary", "privileged"], ...] = (),
+    image_env_dropped: Collection[str] = (),
     transport: httpx.AsyncBaseTransport | None = None,
     retry: RetryPolicy = DEFAULT_RETRY,
     execd_port: int = EXECD_PORT,
@@ -188,6 +192,7 @@ def build(
         create_fields=create_fields,
         group_extension=group_extension,
         volume_ownership=volume_ownership,
+        image_env_dropped=image_env_dropped,
         clock=clock,
         create_timeout_s=create_request_timeout_s,
         workload_http=lambda iid: proxied(workload, iid),

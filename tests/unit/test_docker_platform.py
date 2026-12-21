@@ -123,7 +123,7 @@ class FakeDocker:
         return [f"{r.method} {r.url.path.removeprefix('/v1.44')}" for r in self.requests]
 
 
-def platform_on(fake: FakeDocker, clock: Any = None) -> DockerPlatform:
+def platform_on(fake: FakeDocker, clock: Any = None, **build_kwargs: Any) -> DockerPlatform:
     cfg = docker_config()
     return build(
         socket="/run/docker.sock",
@@ -132,6 +132,7 @@ def platform_on(fake: FakeDocker, clock: Any = None) -> DockerPlatform:
         roots={"work": "/srv/shared", "layers": "/srv/layers"},
         confirm_timeout_s=2.0,
         transport=httpx.MockTransport(fake),
+        **build_kwargs,
     )
 
 
@@ -256,6 +257,14 @@ def archive_file(data: bytes, name: str) -> bytes:
         stream = archive.extractfile(name)
         assert stream is not None
         return stream.read()
+
+
+@pytest.mark.asyncio
+async def test_create_blanks_the_dropped_image_env_on_the_container() -> None:
+    """The names the deployment drops are set empty on the container itself, so its own process carries no value."""
+    fake = FakeDocker()
+    await platform_on(fake, image_env_dropped=("http_proxy", "HTTPS_PROXY")).create(spec())
+    assert json.loads(fake.requests[0].content)["Env"] == ["http_proxy=", "HTTPS_PROXY="]
 
 
 @pytest.mark.asyncio

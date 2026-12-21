@@ -20,7 +20,7 @@ import asyncio
 import contextlib
 import json
 import posixpath
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -103,12 +103,15 @@ class DockerPlatform:
         pacing: Pacing = DEFAULT_PACING,
         output_limit: int = 8 * 1024 * 1024,
         confirm_timeout_s: float = 15.0,
+        image_env_dropped: Collection[str] = (),
     ) -> None:
         """`roots` maps each storage root (`"work"`, each `[inputs.<name>]`) to its directory on the Docker host."""
         self.caps = caps
         self._api = api
         self._clock = clock
         self._roots = dict(roots)
+        # Sent empty with every create, so the container's own process does not carry them either.
+        self._blank_env = [f"{name}=" for name in image_env_dropped]
         self._create_gate = Gated(clock, pacing.create.rate, pacing.create.concurrency)
         self._create_timeout_s = pacing.create.request_timeout_s
         self._delete_gate = Gated(clock, None, pacing.reap.concurrency)
@@ -253,6 +256,8 @@ class DockerPlatform:
             "Labels": dict(spec.labels),
             "HostConfig": host,
         }
+        if self._blank_env:
+            body["Env"] = self._blank_env
         if spec.hostname:
             body["Hostname"] = spec.hostname
         return body
@@ -526,6 +531,7 @@ def build(
     pacing: Pacing = DEFAULT_PACING,
     output_limit: int = 8 * 1024 * 1024,
     confirm_timeout_s: float = 15.0,
+    image_env_dropped: Collection[str] = (),
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> DockerPlatform:
     """A platform on the daemon at `socket`; `transport` is for tests. Call `aclose()` when done."""
@@ -537,4 +543,5 @@ def build(
         pacing=pacing,
         output_limit=output_limit,
         confirm_timeout_s=confirm_timeout_s,
+        image_env_dropped=image_env_dropped,
     )

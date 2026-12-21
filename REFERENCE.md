@@ -426,6 +426,19 @@ Facts a request cannot discover, where a wrong value refuses nothing and misbeha
 |---|---|---|
 | `scratch_dir` | `"/tmp"` | Scratch directory inside a sandbox for directory transfers (`upload_dir`, `download_dir`), which pack a tar archive. A read-only-root sandbox uses its `/.flotilla` tmpfs instead |
 
+### `[registry]` (optional)
+
+Read-only registry access, for the image configs the platform does not read itself. No credential goes in the file:
+a deployment file travels with a recipe, and a registry password must not. The OpenSandbox backend reads image
+configs from the registry (`credential_envs`, `config_cache`); the Docker backend reads them from the daemon.
+`image_env_dropped` applies with either backend.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `credential_envs` | `{}` | Registry host → name of the environment variable holding `username:password` for it, read when a client is constructed and used only to obtain a token. A host not listed is read without credentials, where the registry allows that |
+| `config_cache` | unset | Directory holding image configs between runs. A digest names one config forever, so entries never expire; unset keeps them in memory for the life of the client |
+| `image_env_dropped` | `[]` | Environment names taken out of every image's ENV before the task's Compose `environment` and `env_file` are merged over it: what this registry's images carry that a sandbox must not see, such as a proxy a build baked in. An entry is a name alone, without `=`; a name the task's Compose file or `env_file` sets is the task's own and stays. The processes the client starts get the planned environment and nothing else, and every create sends the names with empty values, so the platform's own process in the sandbox carries no value for them either |
+
 ## Client and harness API
 
 Public names are imported from `flotilla`. A client is one launch: it plans and runs tasks on one deployment and owns

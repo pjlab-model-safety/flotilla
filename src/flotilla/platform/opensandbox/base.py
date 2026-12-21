@@ -122,6 +122,7 @@ class _State(ABC):
     _privileged_extensions: dict[str, Any]
     _group_extension: str | None
     _volume_ownership: tuple[Literal["ordinary", "privileged"], ...]
+    _blank_env: dict[str, str]
     _create_timeout_s: float | None
     _close: Callable[[], Awaitable[None]] | None
     _units: dict[str, _Unit]

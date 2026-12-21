@@ -564,3 +564,19 @@ def test_an_image_environment_entry_no_shell_can_set_is_dropped(tmp_path: Path) 
     env = plan(task_dir(tmp_path), configs=configs).units["main"].context.env
     assert env["IMAGE_ONLY"] == "from-image"
     assert "-XX:ConcGCThreads" not in env and "" not in env
+
+
+def test_a_dropped_image_environment_name_is_gone_unless_the_task_sets_it(tmp_path: Path) -> None:
+    """What the deployment drops goes from the image's ENV alone; a name the task's Compose file sets is its own."""
+    image_env = {"Env": ["IMAGE_ONLY=from-image", "http_proxy=http://image", "KEEP=yes"]}
+    configs = Configs(**{APP: image_env, PEER: image_env})
+    path = task_dir(
+        tmp_path,
+        compose=f"services:\n  main:\n    environment:\n      http_proxy: http://task\n  peer:\n    image: {PEER}\n",
+    )
+    kept = plan(path, configs=configs)
+    assert kept.units["main"].context.env == {"IMAGE_ONLY": "from-image", "http_proxy": "http://task", "KEEP": "yes"}
+    assert kept.units["peer"].context.env == {"IMAGE_ONLY": "from-image", "http_proxy": "http://image", "KEEP": "yes"}
+    dropped = plan(path, configs=configs, image_env_dropped=("http_proxy", "IMAGE_ONLY"))
+    assert dropped.units["main"].context.env == {"KEEP": "yes", "http_proxy": "http://task"}
+    assert dropped.units["peer"].context.env == {"KEEP": "yes"}

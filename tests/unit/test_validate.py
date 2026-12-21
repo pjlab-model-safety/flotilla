@@ -57,6 +57,15 @@ def test_a_task_that_plans_reports_its_services(tmp_path: Path) -> None:
     assert report.task == str(root / "pair") and not report.error
 
 
+def test_the_deployments_dropped_image_env_is_out_of_the_plan(tmp_path: Path) -> None:
+    """`[registry] image_env_dropped` is read by every process that plans, validate included."""
+    client = Flotilla(config(registry={"image_env_dropped": ["http_proxy"]}))
+    client._configs = FakeConfigs(overrides={APP: {"Env": ["http_proxy=http://image", "KEEP=1"]}})
+    task = _task(tmp_path / "tasks", "drop", compose=f"services:\n  main:\n    image: {APP}\n")
+    env = client.plan(task, PLANNING).run.trial.units["main"].context.env
+    assert "http_proxy" not in env and env["KEEP"] == "1"
+
+
 def test_validate_reports_a_loop_in_the_instruction_path(tmp_path: Path) -> None:
     path = _task(tmp_path, "loop", compose=f"services:\n  main:\n    image: {APP}\n")
     instruction = path / "instruction.md"

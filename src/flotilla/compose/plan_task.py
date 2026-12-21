@@ -19,7 +19,7 @@ the trial owns.
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -102,9 +102,11 @@ def plan_task(
     *,
     configs: ImageConfigSource,
     resources: Mapping[str, Resources],
+    image_env_dropped: Collection[str] = (),
 ) -> TrialPlan:
     """Resolve `task` from `task_dir` into a validated `TrialPlan`. Pure apart from `configs`,
-    which reads a registry."""
+    which reads a registry. `image_env_dropped` names the image ENV entries the deployment takes out
+    of every service's environment."""
     project = task.project
     findings = scan(project, env_dir=str(task.env_dir), extra=task.findings)
     # A task error takes precedence if the project also needs missing framework support.
@@ -120,8 +122,12 @@ def plan_task(
     meta = {name: m for name, (_, m) in resolved.items()}
     prefix = _env_prefix(task)
     layout = classify(project.services, _is_file(task_dir, prefix))
-    # `svc.environment` includes `env_file` and overrides the image's own ENV.
-    env = {name: {**meta[name].env, **svc.environment} for name, svc in project.services.items()}
+    # `svc.environment` includes `env_file` and overrides the image's own ENV, less what the deployment drops.
+    dropped = frozenset(image_env_dropped)
+    env = {
+        name: {**{k: v for k, v in meta[name].env.items() if k not in dropped}, **svc.environment}
+        for name, svc in project.services.items()
+    }
 
     plan = TrialPlan(
         task=task.name,
