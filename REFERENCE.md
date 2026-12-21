@@ -722,7 +722,11 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
 - Only the command stream treats HTTP 409 `CONFLICT` as the deployment's explicit busy rejection (`CommandBusy`). Bare
   409s, other codes and conflicts on other routes keep their classification. File routes answer 500 for definite
   refusals with the reason in the message (`permission denied`, `already exists`, `is a directory`, `unknown user`,
-  `unknown group` → `INVALID`); anything else stays transient.
+  `unknown group`, and a target path holding `$NAME`, which the route resolves as a variable it does not have →
+  `INVALID`); anything else stays transient.
+- Uploads are idempotent and retried like reads: a repeated attempt carries the same bytes to the same path
+  (`O_TRUNC`), so a 503 (the platform's own `fork` failing, `resource temporarily unavailable`, under many requests at
+  once) or a lost response is sent again with the transport's backoff. Commands stay unretried.
 - The platform reports `Running` before the sandbox takes requests; first use of an instance waits up to 30 s for
   execd `GET /ready`, once per instance. Status reads, output reads and stop confirmation do not wait.
 - Requests go through `/v1/sandboxes/{id}/proxy/{port}`. A deleted sandbox gets plain-text `404 sandbox route not

@@ -286,6 +286,7 @@ def test_map_status(status: int, code: str | None, category: ErrorCategory, retr
         "error removing file /tmp/d: is a directory",
         "failed to lookup user 4242: user: unknown user 4242",
         "failed to lookup group 4242: group: unknown group 4242",
+        "error resolving target path /x/Main$File. path references undefined environment variables: File",
     ],
 )
 def test_map_status_a_500_naming_a_definite_refusal_is_invalid(message: str) -> None:
