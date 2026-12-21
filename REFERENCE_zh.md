@@ -73,7 +73,7 @@ task/
 
 - 主（agent）服务永远叫 `main`。没有 `main` 服务的任务一律拒绝。
 - 没有 Compose 文件时，任务只有一个 `main` 服务，运行 `[environment].docker_image`。
-- 有 Compose 文件时，`main` 得到 `command: ["sh", "-c", "sleep infinity"]`，除非 Compose 文件覆盖它。任务的 Compose
+- 有 Compose 文件时，`main` 得到 `command: ["sh", "-c", "sleep 2147483647"]`，除非 Compose 文件覆盖它。任务的 Compose
   文件合并在上面，与 `docker compose -f base -f task` 相同。
 - 服务名必须匹配 `[A-Za-z0-9][A-Za-z0-9_.-]*`。
 
@@ -602,7 +602,7 @@ HTTP 客户端并显式关闭它们。错误消息保留 HTTP 状态与受限的
   由路由身份按请求的模式写文件。不回退到命令字符串或普通 `/files/...` 路由。
 - 命令通过固定在 `/.flotilla/bin/busybox` 的 BusyBox 运行。静态二进制随 Flotilla 包发布，在实例的第一条命令之前以
   root 身份、经两次文件请求写入那里（模式 0755），每个实例一次。
-- 沙盒入口是占位进程 `sleep infinity`，所以每个任务镜像都必须提供 `sleep`。服务的主进程是一次 execd 后台 `start`；
+- 沙盒入口是占位进程 `sleep 2147483647`（用普通数字，不用 `infinity`：1.30 之前的 BusyBox 不认），所以每个任务镜像都必须提供 `sleep`。服务的主进程是一次 execd 后台 `start`；
   `state` 读 execd 的记录；`stop` 是 execd 的中断，在 `stop_grace_period` 内确认（execd 不收信号，所以不声明
   `stop_signal`）。
 - execd 守护进程以 root 运行，所以每个任务镜像都必须声明 root `USER`（空、`0`、`0:0` 或 `root`）。用 `USER 0:0`

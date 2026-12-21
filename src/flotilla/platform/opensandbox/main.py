@@ -15,8 +15,10 @@ from flotilla.platform.opensandbox.base import _State, _Unit
 from flotilla.platform.toolkit import SandboxRoot, confirm_stopped
 
 #: The sandbox's own process while the service's main process is not running: the image's `sleep`, the one tool the
-#: platform injects into images that ship no coreutils (it does not inject `tail`).
-PLACEHOLDER_ENTRYPOINT = ("sleep", "infinity")
+#: platform injects into images that ship no coreutils (it does not inject `tail`). A plain number rather than
+#: `infinity`: BusyBox before 1.30 (Alpine 3.9 and older) rejects the word and the sandbox exits 1 before any
+#: command can run.
+PLACEHOLDER_ENTRYPOINT = ("sleep", "2147483647")
 
 
 class MainProcesses(_State):
