@@ -24,8 +24,8 @@ Flotilla 的查表材料：任务与 Compose 字段、部署文件、客户端�
   在那一刻指向的镜像，计划和运行记录都带着这个 digest。可复现的是计划，不是任务。
 - 声明了 `build:` 的任务，或只有 `Dockerfile`、没有 `[environment].docker_image` 的单服务任务，一律拒绝。先发布镜像，
   再按名引用。
-- 每个镜像自己的 `USER` 必须是 root，除非后端声明了 `non_root_image_user`（OpenSandbox 要求 root：它的 execd 就是
-  沙盒入口）。应用身份用 Compose `user` 声明，写成数字 `uid[:gid]`。
+- 镜像自己的 `USER` 不是 root 时，需要后端的 `non_root_image_user` 能力：平台的 exec 守护进程以该用户运行，所以 Flotilla
+  在实例里做的每件事也都以它运行。应用身份用 Compose `user` 声明，写成数字 `uid[:gid]`。
 - 多步 Harbor 任务一律拒绝：一次运行就是一次 agent 运行加一次判分。
 - 任务可以声明多个 Actor，并用自己的脚本替换 setup、collect 与 verify，而不声明 `schema_version`；
   [DESIGN_zh.md](DESIGN_zh.md#第-2-章-任务协议) 说明这需要什么。
@@ -147,7 +147,7 @@ Flotilla 不支持的字段属于四类之一。含义是后端能兑现的字�
 | `environment` | 支持，包括 Docker 接受、但不是 shell 标识符的名字（`discovery.type`）。没有值的键（从宿主继承）拒绝：不存在宿主环境 |
 | `env_file` | `environment/` 内的一个路径或路径列表，短或长（`path`、`required`）形式。路径必须是字面的并留在任务内。`environment` 条目优先 |
 | `working_dir` | 支持为绝对字面路径。相对路径、开头的 `~` 与 `$` 拒绝：exec 通道会为它自己的 daemon 展开或解析它们，而不是为沙盒 |
-| `user` | 支持为数字 `uid[:gid]`。具名用户或组拒绝，而不是在镜像内查找：查找意味着从中创建容器，这会让规划需要 Docker daemon。镜像 `USER` 非 root 时，需要部署的 `non_root_image_user` 能力，与 Compose `user` 无关 |
+| `user` | 支持为数字 `uid[:gid]`。具名用户或组拒绝，而不是在镜像内查找：只有运行中的实例才有它的 `/etc/passwd`，而规划不创建任何实例。镜像 `USER` 非 root 时，需要部署的 `non_root_image_user` 能力，与 Compose `user` 无关 |
 | `depends_on` | 列表或映射。条件 `service_started`、`service_healthy`、`service_completed_successfully` 与 `required` 支持；依赖的 `restart` 等价 |
 | `healthcheck` | `test`、`interval`、`timeout`、`retries`、`start_period`、`start_interval`、`disable`。声明的 healthcheck 必须给出 `test`：只覆盖时间参数而沿用镜像的 test 未实现。没有声明 healthcheck 的服务继承镜像的 `HEALTHCHECK`；`["NONE"]` 或 `disable: true` 关掉它 |
 | `volumes` | 见 [卷与 bind 挂载](#卷与-bind-挂载) |
@@ -600,13 +600,17 @@ HTTP 客户端并显式关闭它们。错误消息保留 HTTP 状态与受限的
 
 - execd release **1.1.1 或更高**。命令是带数字身份字段的 `argv` 请求；文件操作走 `/v1/filesystem/{uid}/{gid}/...`，
   由路由身份按请求的模式写文件。不回退到命令字符串或普通 `/files/...` 路由。
-- 命令通过固定在 `/.flotilla/bin/busybox` 的 BusyBox 运行。静态二进制随 Flotilla 包发布，在实例的第一条命令之前以
-  root 身份、经两次文件请求写入那里（模式 0755），每个实例一次。
+- 命令通过固定的 BusyBox 运行。静态二进制随 Flotilla 包发布，在实例的第一条命令之前经两次文件请求写入（模式 0755），
+  每个实例一次：root 镜像在 `/.flotilla/bin/busybox`，只读根文件系统在它的框架 tmpfs 上，其余以镜像用户身份写在
+  `/tmp/.flotilla/bin/busybox`。
 - 沙盒入口是占位进程 `sleep infinity`，所以每个任务镜像都必须提供 `sleep`。服务的主进程是一次 execd 后台 `start`；
   `state` 读 execd 的记录；`stop` 是 execd 的中断，在 `stop_grace_period` 内确认（execd 不收信号，所以不声明
   `stop_signal`）。
-- execd 守护进程以 root 运行，所以每个任务镜像都必须声明 root `USER`（空、`0`、`0:0` 或 `root`）。用 `USER 0:0`
-  发布镜像，用 Compose `user` 声明应用身份。
+- 守护进程以镜像的 `USER` 运行，只有带 `SETUID`/`SETGID` 才能切换身份，非 root 镜像没有这两个能力。所以在 root 镜像里
+  Flotilla 自己的工作（BusyBox、管理命令、文件写入）以 root 运行；在非 root 镜像里全部以镜像用户运行，这是实例能取的
+  唯一身份。数字 `USER` 在 create 时就知道；具名 `USER` 在 execd 应答后从镜像自己的 `/etc/passwd`（`user:group` 时还有
+  `/etc/group`）读一次，查不到条目则实例失败。那里写的每个文件都归镜像用户所有，不管请求的是谁。这样的实例写不了
+  `/etc/hosts`，所以需要名字解析的非 root 镜像（与别的服务共网、有 `extra_hosts`）被拒绝（`Capabilities.non_root_hosts`）。
 - OpenSandbox 不能设置服务主机名或应用交换上限；这些请求在准入时失败。它不重启主进程：服务以 Docker 会重启的方式
   退出时本次运行作废。
 - 从未启动的前台命令（二进制缺失、不可执行、不在 `PATH`）是确定的非零退出，不是未知结果。因资源不足失败的 `fork`
@@ -627,9 +631,10 @@ HTTP 客户端并显式关闭它们。错误消息保留 HTTP 状态与受限的
   存储标识符（`@user`、`@user:<owner>`）可以不经解释地工作；`root_subpath` 给每个 `subPath` 加前缀。具名输入根上的卷
   用 `[inputs.<name>]`，其余用 `[storage]`。存储沙盒以读写挂载工作根，以只读挂载每个输入根。
 - 每个可写挂载都点名会写它的身份；后端在主进程启动前为每个身份把它变成可写。`volume_ownership` 里的类别在卷条目上声明
-  `uid`/`gid`/`mode "0755"`；否则后端在第一次 `start` 时通过 BusyBox 以 root 运行：一个写者做 `chown`；多个写者，
+  `uid`/`gid`/`mode "0755"`；否则后端在第一次 `start` 时通过 BusyBox 运行：一个写者做 `chown`；多个写者，
   或特权运行时（它的 root 不拥有外部创建的存储），让目录归第一个写者所有，并打开它下面的所有东西（`chmod a+rwX`，
-  execd 自己的 `opensandbox-execd` 除外）。
+  execd 自己的 `opensandbox-execd` 除外）。create 声明了属主的那个单写者不需要任何操作，这是非 root 镜像里唯一能启动的
+  形态：那里的 `chown` 以镜像用户运行，会失败。
 - `link = "cidr"` 要求准确的 `sandbox_cidrs`。`link = "sandbox"` 使用 `sandbox:<id>` 对端目标。create 使用公共顶层
   `networkPolicy`；替换用 `PUT /v1/sandboxes/{id}/networkpolicy`。没有厂商特定的回退。
 - `connect` 与 `set_egress` 都用沙盒的 execd token 为每个沙盒整体发送一份 `networkPolicy`（出网加对端）。`connect`
@@ -748,11 +753,12 @@ Compose 能对容器要求的其他一切都会透传：`privileged`；`/dev/fus
 - **生命周期 API。** 带 `/v1` 的服务器根；单容器实例的 create、get、按标签 list、delete、TTL 续租。create 接受顶层
   `networkPolicy` 与受管字段。`list(labels)` 必须能按标签找到一个已创建的实例（丢失的响应就这样对账）。
 - **Exec 守护进程。** 每个沙盒一个，经平台的沙盒代理路由可达（需要时在 `opensandbox.create_fields` 里声明显式端口）。
-  以 root 运行以初始化并应用每条命令的数字身份；release 1.1.1+。
+  以镜像的 `USER` 运行，应用每条命令的数字身份；release 1.1.1+。
 - **共享存储。** 一个每个沙盒 worker 都一致可见的共享根（各处由同一份存储支撑的宿主路径，或带子路径根的 RWX PVC）。
   实例只收到声明的挂载；未声明的卷不得自动挂载。平台在第一个挂载它的实例创建时创建声明挂载的目录。
 - **镜像 registry。** 从 worker 可达，按 digest 拉取，linux/amd64。Flotilla 只读；客户端凭据只需要拉取权限。
-- **BusyBox 与存储镜像。** 固定的静态 BusyBox 随包发布，写入每个沙盒的 `/.flotilla/bin/busybox`；共享存储上不需要
+- **BusyBox 与存储镜像。** 固定的静态 BusyBox 随包发布，写入每个沙盒（`/.flotilla/bin/busybox`；镜像 `USER` 非 root 且根
+  可写时是 `/tmp/.flotilla/bin/busybox`）；共享存储上不需要
   任何东西。任务镜像必须提供 `sleep`。按 digest 钉住的存储镜像（scratch + BusyBox）是存储沙盒的镜像。
 - **配额与标签。** 有长度上限的标签用于属主/对账；实例与 TTL 配额至少覆盖调用方的并发、`[reaper]` 预算与存储沙盒。
   并发由调用方控制在配额之内。

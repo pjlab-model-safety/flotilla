@@ -15,9 +15,16 @@ from flotilla.platform.base import Capabilities
 
 def admission_errors(plan: TrialPlan, caps: Capabilities) -> Iterator[str]:
     """Every way this deployment's capabilities fall short of the plan, per unit first, then the plan as a whole."""
+    topology = network.topology(plan)
     for name, unit in sorted(plan.units.items()):
         if unit.non_root_image_user is not None and not caps.non_root_image_user:
             yield f"{name}: deployment requires a root image, but image USER is {unit.non_root_image_user!r}"
+        if unit.non_root_image_user is not None and topology.needs_hosts(name) and not caps.non_root_hosts:
+            yield (
+                f"{name}: deployment cannot write /etc/hosts of a non-root image "
+                f"(USER {unit.non_root_image_user!r}), which {name} needs for "
+                f"{', '.join(sorted(topology.names_of(name)))}"
+            )
         if unit.hostname and not caps.hostname:
             yield f"{name}: deployment cannot set hostname {unit.hostname!r} for gethostname()"
         if unit.memswap_limit is not None and not caps.memswap_limit:
@@ -70,7 +77,6 @@ def admission_errors(plan: TrialPlan, caps: Capabilities) -> Iterator[str]:
             yield f"{name}: {message}"
     if plan.external.mode not in caps.external_forms:
         yield f"deployment cannot let services reach the network as {plan.external.mode!r} ([environment] network_mode)"
-    topology = network.topology(plan)
     if topology.linked() and (not caps.link or len(topology.members()) > caps.link_max_members):
         yield "deployment cannot connect this task's services"
     if any(plan.external_mounts.values()) and not caps.shared_volume:

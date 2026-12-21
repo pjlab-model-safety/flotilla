@@ -49,20 +49,20 @@ def addr_argv(busybox: str, dev: str) -> tuple[str, ...]:
 async def read_internal_address(execd: Execd, iid: str) -> str:
     """Read the IPv4 of the instance's default-route device via execd. Failures are transient at `address`.
 
-    `iid` is only used in diagnostics; `execd` already targets the instance.
+    `iid` is only used in diagnostics; `execd` already targets the instance. `BUSYBOX` in the argv is the
+    logical path, which `Execd` maps to the instance's own.
     """
-    busybox = BUSYBOX
-    dev = parse_default_dev((await _run(execd, route_argv(busybox))).decode(errors="replace"))
+    dev = parse_default_dev((await _run(execd, route_argv(BUSYBOX))).decode(errors="replace"))
     if dev is None:
         raise _fail(f"instance {iid} has no default route device (ip route show default has no dev)")
-    addr = parse_dev_ipv4((await _run(execd, addr_argv(busybox, dev))).decode(errors="replace"), dev)
+    addr = parse_dev_ipv4((await _run(execd, addr_argv(BUSYBOX, dev))).decode(errors="replace"), dev)
     if addr is None:
         raise _fail(f"instance {iid} device {dev} has no IPv4 address")
     return addr
 
 
 async def _run(execd: Execd, argv: tuple[str, ...]) -> bytes:
-    proc = ProcessSpec(argv=argv, uid=0, gid=0, cwd="/", env=_ADDR_ENV, timeout_s=_EXEC_TIMEOUT_S)
+    proc = ProcessSpec(argv=argv, uid=0, gid=0, as_image_user=True, cwd="/", env=_ADDR_ENV, timeout_s=_EXEC_TIMEOUT_S)
     result = await execd.exec(proc)
     if result.exit_code != 0:
         raise _fail(f"{' '.join(argv)} exit code {result.exit_code}: {result.stderr.decode(errors='replace')[:200]}")

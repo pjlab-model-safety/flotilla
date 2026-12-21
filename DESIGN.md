@@ -483,7 +483,7 @@ Capabilities are grouped by semantics, and each one asks whether the backend can
 | Network | Interconnecting instances; UDP; per-network isolation; the egress forms (`none`/`any`/`allowlist`); whether egress can be widened |
 | Mounts | Shared volumes; copying a named volume's initial content from the image; tmpfs; read-only root; `shm_size` |
 | Security | `cap_add`/`cap_drop`; `no-new-privileges`, `seccomp`; `group_add`; `ulimits`; `pids_limit`; `privileged`; each device (`fuse`, `kvm`, `tun`) declared separately |
-| Process and identity | A non-root image `USER`; `hostname` changing `gethostname()` |
+| Process and identity | A non-root image `USER`; writing `/etc/hosts` in one (`non_root_hosts`); `hostname` changing `gethostname()` |
 | Resources | GPU; `storage_mb`; `os` |
 | The rest of Compose | Namespaced `sysctls`; `dns*`; static IPs; `memswap_limit` |
 

@@ -431,6 +431,9 @@ class InstanceSpec(Sandbox):
     group: str | None = None
     main: MainProcess | None = None
     entrypoint: tuple[str, ...] = ()
+    #: The image USER when it is not root: the identity the instance's own agent (the platform's exec daemon)
+    #: runs as. None is a root image. Independent of `main.uid`/`main.gid`, the service process's Compose user.
+    non_root_image_user: str | None = None
 
 
 @dataclass(frozen=True)
@@ -442,6 +445,9 @@ class ProcessSpec:
     that the process's standard streams are redirected from and to, opened as the process's own identity the way
     a shell's `<`, `>` and `2>` open them: a missing `stdin` ends the process before it runs, and an output file
     is created or truncated. None keeps the stream the backend's.
+
+    `as_image_user` runs the process as the instance's image user instead of `uid`/`gid`: for a backend's own
+    management commands, which a non-root image leaves no other identity to run as.
     """
 
     argv: tuple[str, ...]
@@ -453,6 +459,7 @@ class ProcessSpec:
     stdin: str | None = None
     stdout: str | None = None
     stderr: str | None = None
+    as_image_user: bool = False
 
 
 @dataclass(frozen=True)
@@ -479,6 +486,19 @@ class Topology:
     def linked(self) -> bool:
         """Whether any two members share a network, i.e. there is a link to make."""
         return any(len(net.members) > 1 for net in self.networks.values())
+
+    def names_of(self, member: str) -> frozenset[str]:
+        """Host names `member` gets from its hosts file: its `extra_hosts` and the names on every network it
+        shares with another member."""
+        names = set(self.extra_hosts.get(member, ()))
+        for net in self.networks.values():
+            if member in net.members and len(net.members) > 1:
+                names.update(net.names)
+        return frozenset(names)
+
+    def needs_hosts(self, member: str) -> bool:
+        """Whether `member` has a hosts entry to write: anything in its hosts file that is not already there."""
+        return bool(self.names_of(member))
 
 
 # Instance handles and state

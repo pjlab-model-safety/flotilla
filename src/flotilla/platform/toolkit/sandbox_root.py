@@ -87,9 +87,9 @@ class SandboxRoot:
     mounted into it.
 
     Every request goes straight to the platform. Ownership and permission changes and existence checks run as
-    root commands with `timeout_s` each; `tool_env` is added to the environment of `execute`; `label` names the
-    sandbox in error messages. `busybox=True` runs those commands through the instance's BusyBox, the one tool a
-    unit is sure to have; otherwise they are the image's own tools.
+    management commands (`_run`) with `timeout_s` each; `tool_env` is added to the environment of `execute`;
+    `label` names the sandbox in error messages. `busybox=True` runs those commands through the instance's
+    BusyBox, the one tool a unit is sure to have; otherwise they are the image's own tools.
 
     Failures raise `FlotillaError` without a stage, the platform's own errors as it raised them (see
     `FileRoot`).
@@ -318,8 +318,9 @@ class SandboxRoot:
         env: dict[str, str] | None = None,
         check: bool = True,
     ) -> ExecResult:
-        """Run one root command once. `check=False` returns a non-zero exit to the caller, which interprets the
-        exit code itself (`stat`). The platform's errors are raised as it raised them; only `stat`
+        """Run one management command once: as root, or where the instance's image user is not root, as that user
+        (`as_image_user`; Docker always gives root). `check=False` returns a non-zero exit to the caller, which
+        interprets the exit code itself (`stat`). The platform's errors are raised as it raised them; only `stat`
         retries them."""
         if self._busybox and argv[0] != BUSYBOX:
             argv = (BUSYBOX, *argv)
@@ -327,6 +328,7 @@ class SandboxRoot:
             argv=argv,
             uid=0,
             gid=0,
+            as_image_user=True,
             cwd="/",
             env=_ENV if env is None else env,
             timeout_s=self._timeout_s if timeout_s is None else timeout_s,
@@ -348,7 +350,9 @@ class InstanceRoot(SandboxRoot):
 
     Files and directories are written through the file interface as the owner they are for, which on a platform
     that routes a request by identity (OpenSandbox execd) is the identity that writes them
-    (`Capabilities.file_owner_needs`). Everything else runs through the instance's BusyBox as root.
+    (`Capabilities.file_owner_needs`). Everything else runs through the instance's BusyBox as the instance's
+    image user. In an image whose USER is not root there is no other identity to take: there every write and
+    every command is the image user's, whoever they were asked for.
     """
 
     def __init__(

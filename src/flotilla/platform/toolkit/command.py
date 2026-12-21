@@ -37,17 +37,20 @@ def env_aliases(env_keys: Sequence[str]) -> dict[str, str]:
     }
 
 
-def wrap_argv(argv: Sequence[str], env_keys: Sequence[str], redirects: str = "") -> list[str]:
+def wrap_argv(
+    argv: Sequence[str], env_keys: Sequence[str], redirects: str = "", *, busybox: str = BUSYBOX
+) -> list[str]:
     """Wrap with `env -i` to clear the inherited env, bring back only `env_keys` by name, then exec the argv.
 
     Values reach sh's env via the request `envs`; sh expands `K="$K"` for `env -i`; `$0` is `flotilla`, `"$@"` the
     original argv. A name sh cannot reference is quoted and reads its value from its alias (`env_aliases`). The
     script holds only names, never values. Keys are sorted (deterministic). `redirects` (`redirections`) is
-    applied by the outermost shell, so the streams it opens pass through every `exec` to the argv.
+    applied by the outermost shell, so the streams it opens pass through every `exec` to the argv. `busybox` is
+    the path of the instance's BusyBox the shells run through.
     """
     aliases = sorted(env_aliases(env_keys).items())
     assigns = "".join(f'{shlex.quote(key)}="${alias}" ' for key, alias in aliases)
-    command = f'exec {BUSYBOX} env -i {assigns}"$@"{redirects}'
+    command = f'exec {busybox} env -i {assigns}"$@"{redirects}'
     if "HOME" not in env_keys:
         # Resolve inside the cleared environment, after execd applies uid/gid.
         # Never reuse the daemon's HOME or load a login shell. Read passwd on
@@ -59,8 +62,8 @@ def wrap_argv(argv: Sequence[str], env_keys: Sequence[str], redirects: str = "")
             "'$3 == uid {print $6; exit}' /etc/passwd 2>/dev/null)\"; "
             f'exec "$0" env -i HOME="${{HOME:-/}}" {assigns}"$@"'
         )
-        command = f'exec {BUSYBOX} env -i {carried}{BUSYBOX} sh -c {shlex.quote(defaults)} {BUSYBOX} "$@"{redirects}'
-    return [BUSYBOX, "sh", "-c", command, "flotilla", *argv]
+        command = f'exec {busybox} env -i {carried}{busybox} sh -c {shlex.quote(defaults)} {busybox} "$@"{redirects}'
+    return [busybox, "sh", "-c", command, "flotilla", *argv]
 
 
 def redirections(proc: ProcessSpec) -> str:

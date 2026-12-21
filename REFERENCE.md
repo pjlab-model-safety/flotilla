@@ -26,9 +26,9 @@ installation and a first run are in [README.md](README.md).
   digest. The plan, not the task, is what is reproducible.
 - A task declaring `build:`, or a single-service task with only a `Dockerfile` and no `[environment].docker_image`,
   is refused. Publish the image first and name it.
-- Every image's own `USER` must be root unless the backend declares `non_root_image_user` (OpenSandbox requires root:
-  its execd is the sandbox entrypoint). Declare the application identity with Compose `user`, numerically as
-  `uid[:gid]`.
+- An image whose own `USER` is not root requires the backend's `non_root_image_user` capability: the platform's
+  exec daemon runs as that user, so everything Flotilla does in the instance runs as it too. Declare the application
+  identity with Compose `user`, numerically as `uid[:gid]`.
 - Multi-step Harbor tasks are refused: one run is one agent run plus one verification.
 - A task may declare several Actors and replace setup, collect and verify with its own scripts without declaring a
   `schema_version`; [DESIGN](DESIGN.md#chapter-2-the-task-protocol) says what that takes.
@@ -165,7 +165,7 @@ never here: it is platform-dependent, kept in the plan, and checked before any s
 | `environment` | Supported, including names Docker accepts that are not shell identifiers (`discovery.type`). A key without a value (inherit from host) is rejected: there is no host environment |
 | `env_file` | A path or list of paths inside `environment/`, in short or long (`path`, `required`) form. Paths must be literal and stay inside the task. `environment` entries win |
 | `working_dir` | Supported as an absolute literal path. Relative paths, a leading `~`, and `$` are rejected: the exec channel would expand or resolve them for its own daemon, not the sandbox |
-| `user` | Supported as a numeric `uid[:gid]`. A named user or group is rejected rather than looked up inside the image: a lookup would mean creating a container from it, which would make planning need a Docker daemon. An image with non-root `USER` requires the deployment's `non_root_image_user` capability, independently of the Compose `user` |
+| `user` | Supported as a numeric `uid[:gid]`. A named user or group is rejected rather than looked up inside the image: only a running instance has its `/etc/passwd`, and planning creates none. An image with non-root `USER` requires the deployment's `non_root_image_user` capability, independently of the Compose `user` |
 | `depends_on` | List or map. Conditions `service_started`, `service_healthy`, `service_completed_successfully`, and `required` are supported; the dependency's `restart` is equivalent |
 | `healthcheck` | `test`, `interval`, `timeout`, `retries`, `start_period`, `start_interval`, `disable`. A declared healthcheck must give `test`: overriding timings while inheriting the image's test is unimplemented. A service that declares no healthcheck inherits the image's `HEALTHCHECK`; `["NONE"]` or `disable: true` turns it off |
 | `volumes` | See [Volumes and bind mounts](#volumes-and-bind-mounts) |
@@ -678,14 +678,20 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
 - execd release **1.1.1 or later**. Commands are `argv` requests with numeric identity fields; file operations use
   `/v1/filesystem/{uid}/{gid}/...`, where the route identity writes the file with the requested mode. No fallback to
   command-string or plain `/files/...` routes.
-- Commands run through pinned BusyBox at `/.flotilla/bin/busybox`. The static binary ships inside the Flotilla
-  package and is written there as root (mode 0755) via two file requests before the instance's first command, once per
-  instance.
+- Commands run through pinned BusyBox. The static binary ships inside the Flotilla package and is written in (mode
+  0755) via two file requests before the instance's first command, once per instance: at `/.flotilla/bin/busybox`
+  in a root image and on the framework tmpfs of a read-only root, at `/tmp/.flotilla/bin/busybox` as the image user
+  otherwise.
 - The sandbox entrypoint is the placeholder `sleep infinity`, so every task image must provide `sleep`. The service's
   main process is an execd background `start`; `state` reads execd's record; `stop` is execd's interrupt, confirmed
   within `stop_grace_period` (execd takes no signal, so no `stop_signal` is declared).
-- The daemon runs as root, so every task image must declare a root `USER` (empty, `0`, `0:0`, or `root`). Publish the
-  image with `USER 0:0` and declare the application identity with Compose `user`.
+- The daemon runs as the image's `USER` and switches identity only with `SETUID`/`SETGID`, which a non-root image
+  does not have. So in a root image Flotilla's own work (BusyBox, management commands, file writes) runs as root;
+  in a non-root image all of it runs as the image user, the one identity the instance can take. A numeric `USER` is
+  known at create; a name is read once execd answers, from the image's own `/etc/passwd` (`/etc/group` for
+  `user:group`), and a name with no entry fails the instance. Every file written there is owned by the image user,
+  whatever owner was asked for. Such an instance cannot have its `/etc/hosts` written, so a non-root image that
+  needs a name (a network shared with another service, `extra_hosts`) is refused (`Capabilities.non_root_hosts`).
 - OpenSandbox cannot set the service hostname or apply a swap limit; these requests fail admission. It does not
   restart a main process: a service that exits the way Docker would restart voids the run.
 - A foreground command that never started (missing binary, not executable, not in `PATH`) is a definite nonzero exit,
@@ -711,9 +717,11 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
   `[storage]`. A storage sandbox mounts the work root read-write and each input root read-only.
 - Every writable mount names the identities that write it; the backend makes it writable for each before the main
   process starts. `volume_ownership` classes get declared `uid`/`gid`/`mode "0755"` on the volume entry; otherwise the
-  backend runs as root through BusyBox at first `start`: one writer gets `chown`; several writers, or the privileged
+  backend runs through BusyBox at first `start`: one writer gets `chown`; several writers, or the privileged
   runtime (whose root does not own externally created storage), get the directory owned by the first writer and
-  everything below it opened (`chmod a+rwX`, except execd's own `opensandbox-execd`).
+  everything below it opened (`chmod a+rwX`, except execd's own `opensandbox-execd`). A single writer that the
+  create declared the owner needs nothing, which is the only shape that starts in a non-root image: a `chown`
+  there runs as the image user and fails.
 - `link = "cidr"` requires accurate `sandbox_cidrs`. `link = "sandbox"` uses `sandbox:<id>` peer targets. Create uses
   the common top-level `networkPolicy`; replacement uses `PUT /v1/sandboxes/{id}/networkpolicy`. No
   provider-specific fallback.
@@ -851,16 +859,17 @@ Required from the platform:
   instances. Create accepts the top-level `networkPolicy` and the managed fields. `list(labels)` must find a created
   instance by its labels (lost responses are reconciled that way).
 - **Exec daemon.** One per sandbox, reachable through the platform's sandbox proxy route (declare an explicit port in
-  `opensandbox.create_fields` if needed). Runs as root to initialize and to apply each command's numeric identity;
+  `opensandbox.create_fields` if needed). Runs as the image's `USER` and applies each command's numeric identity;
   release 1.1.1+.
 - **Shared storage.** One shared root visible consistently to every sandbox worker (host path backed by the same
   storage everywhere, or an RWX PVC with a subpath root). Instances receive only declared mounts; undeclared volumes
   must not be auto-mounted. The platform creates a declared mount's directory with the first instance that mounts it.
 - **Image registry.** Reachable from workers, digest-pinned pulls, linux/amd64. Flotilla reads; client credentials
   need pull access only.
-- **BusyBox and the storage image.** The pinned static BusyBox ships in the package and is written to each sandbox at
-  `/.flotilla/bin/busybox`; nothing is needed on shared storage for it. Task images must provide `sleep`. The
-  digest-pinned storage image (scratch + BusyBox) is the image of storage sandboxes.
+- **BusyBox and the storage image.** The pinned static BusyBox ships in the package and is written to each sandbox
+  (`/.flotilla/bin/busybox`, or `/tmp/.flotilla/bin/busybox` where the image's USER is not root and the root is
+  writable); nothing is needed on shared storage for it. Task images must provide `sleep`. The digest-pinned
+  storage image (scratch + BusyBox) is the image of storage sandboxes.
 - **Quotas and labels.** Bounded-length labels for ownership/reconciliation; instance and TTL quotas at least
   covering the caller's concurrency, the `[reaper]` budgets and the storage sandboxes. Concurrency is the caller's
   to keep inside the quota.
