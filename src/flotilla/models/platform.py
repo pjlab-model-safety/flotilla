@@ -473,11 +473,14 @@ class LinkNetwork:
 
 @dataclass(frozen=True)
 class Topology:
-    """What `connect` makes true for a group: its networks by name, and each member's Compose `extra_hosts`
-    (host -> literal address). Member names are the keys of `connect`'s members."""
+    """What `connect` makes true for a group: its networks by name, each member's Compose `extra_hosts`
+    (host -> literal address), and the members whose hosts file is left alone (`no_hosts`: a deployment that
+    cannot write the hosts of a non-root image, for a unit that declares nothing to resolve). Member names are
+    the keys of `connect`'s members."""
 
     networks: Mapping[str, LinkNetwork] = field(default_factory=dict)
     extra_hosts: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    no_hosts: frozenset[str] = frozenset()
 
     def members(self) -> frozenset[str]:
         """Members on at least one network."""
@@ -497,8 +500,9 @@ class Topology:
         return frozenset(names)
 
     def needs_hosts(self, member: str) -> bool:
-        """Whether `member` has a hosts entry to write: anything in its hosts file that is not already there."""
-        return bool(self.names_of(member))
+        """Whether `member` has a hosts entry to write: anything in its hosts file that is not already there,
+        in a member whose hosts file is written."""
+        return member not in self.no_hosts and bool(self.names_of(member))
 
 
 # Instance handles and state

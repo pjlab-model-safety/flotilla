@@ -630,7 +630,9 @@ HTTP 客户端并显式关闭它们。错误消息保留 HTTP 状态与受限的
   Flotilla 自己的工作（BusyBox、管理命令、文件写入）以 root 运行；在非 root 镜像里全部以镜像用户运行，这是实例能取的
   唯一身份。数字 `USER` 在 create 时就知道；具名 `USER` 在 execd 应答后从镜像自己的 `/etc/passwd`（`user:group` 时还有
   `/etc/group`）读一次，查不到条目则实例失败。那里写的每个文件都归镜像用户所有，不管请求的是谁。这样的实例写不了
-  `/etc/hosts`，所以需要名字解析的非 root 镜像（与别的服务共网、有 `extra_hosts`）被拒绝（`Capabilities.non_root_hosts`）。
+  `/etc/hosts`，所以部署也写不了时（`Capabilities.non_root_hosts` 为假），声明了要解析的名字的非 root 镜像被拒绝：
+  `depends_on` 的服务（在两者共有的网上），或 `extra_hosts`。什么都没声明的照常准入，只是解析不了任何同伴：数据库不会去查
+  读它的应用，也没有谁查 agent 所在的服务。
 - OpenSandbox 不能设置服务主机名或应用交换上限；这些请求在准入时失败。它不重启主进程：服务以 Docker 会重启的方式
   退出时本次运行作废。
 - 从未启动的前台命令（二进制缺失、不可执行、不在 `PATH`）是确定的非零退出，不是未知结果。因资源不足失败的 `fork`

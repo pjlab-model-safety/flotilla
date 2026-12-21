@@ -19,7 +19,7 @@ from flotilla.models.plan import (
     Unit,
     Upload,
 )
-from flotilla.platform.base import ExternalPolicy, Resources, SharedVolume, TmpfsMount
+from flotilla.platform.base import Capabilities, ExternalPolicy, Resources, SharedVolume, TmpfsMount
 from flotilla.platform.opensandbox import hosts
 
 CTX = ExecContext(env={"PATH": "/usr/bin:/bin"}, uid=0, gid=0, cwd="/")
@@ -332,6 +332,23 @@ def test_topology_single_network() -> None:
         "default": frozenset({"main", "web", "app", "db"})
     }
     assert topo.linked()
+
+
+def test_topology_leaves_a_non_root_unit_alone_where_hosts_cannot_be_written(caps: Capabilities) -> None:
+    """A non-root database gets no hosts write where the deployment cannot write one: it declares nothing to
+    resolve, though the whole network is in `names_of`. The application that reads it declares it, and keeps
+    its names."""
+    plan = _web_app_db()
+    plan = replace(plan, units={**plan.units, "db": replace(plan.units["db"], non_root_image_user="999:999")})
+    topo = network.topology(plan, replace(caps, non_root_hosts=False))
+    assert topo.no_hosts == frozenset({"db"})
+    assert topo.names_of("db") == frozenset({"main", "web", "app", "db", "database"})
+    assert not topo.needs_hosts("db") and topo.needs_hosts("app")
+    assert network.topology(plan, caps).needs_hosts("db")
+    assert network.declared_names(plan, topo, "db") == frozenset()
+    assert network.declared_names(plan, topo, "app") == frozenset({"db", "database"})
+    assert network.declared_names(plan, topo, "web") == frozenset({"app"})
+    assert network.declared_names(plan, topo, "main") == frozenset()
 
 
 def test_single_unit_trial_has_no_link() -> None:

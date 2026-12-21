@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from flotilla.compose.normalize import KEEPALIVE, normalize
+from flotilla.core import network
 from flotilla.core.admission import admission_errors
 from flotilla.platform.base import Capabilities
 from flotilla.platform.opensandbox.privileged import combination_errors
@@ -71,17 +72,23 @@ def test_a_non_root_image_needing_no_name_needs_no_hosts_write(caps: Capabilitie
 
 
 def test_a_non_root_image_needing_a_name_is_refused_where_hosts_cannot_be_written(caps: Capabilities) -> None:
-    """Each member of a shared network, and a service with `extra_hosts`, gets names from its hosts file."""
-    linked = _project({"db": {"image": "pg"}})
+    """What a service declares it resolves: a service it `depends_on` on a network they share, and its
+    `extra_hosts`. Sharing a network alone is no evidence: the database never looks up the application."""
+    capable = {"non_root_image_user": True, "non_root_hosts": False}
+    peers = _project({"db": {"image": "pg"}})
+    assert not _non_root_errors(peers, caps, **capable)
+    plan = plan_project(peers, user="1000:1000")
+    no_hosts = replace(caps, non_root_image_user=True, non_root_hosts=False)
+    assert network.topology(plan, no_hosts).no_hosts == frozenset({"main", "db"})
+    assert not network.topology(plan, caps).no_hosts
+    linked = _project({"db": {"image": "pg"}, "app": {"image": "a", "depends_on": ["db"]}})
     assert not _non_root_errors(linked, caps, non_root_image_user=True)
-    assert _non_root_errors(linked, caps, non_root_image_user=True, non_root_hosts=False) == [
-        "db: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), which db needs for db, main",
-        "main: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), "
-        "which main needs for db, main",
+    assert _non_root_errors(linked, caps, **capable) == [
+        "app: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), which app needs for db"
     ]
     extra = _project({"main": {"image": "m", "command": list(KEEPALIVE), "extra_hosts": {"license": "10.9.9.9"}}})
     assert not _non_root_errors(extra, caps, non_root_image_user=True)
-    assert _non_root_errors(extra, caps, non_root_image_user=True, non_root_hosts=False) == [
+    assert _non_root_errors(extra, caps, **capable) == [
         "main: deployment cannot write /etc/hosts of a non-root image (USER '1000:1000'), which main needs for license"
     ]
 

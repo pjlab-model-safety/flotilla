@@ -147,7 +147,8 @@ class Network(_State):
 
         A lone instance looks nothing up: its hosts are written only for `extra_hosts`, so a deployment with no
                 internal address per sandbox still runs it. An instance with no name to resolve (`Topology.needs_hosts`)
-                gets no hosts write, so an image whose USER is not root is left alone as long as it needs none.
+                gets no hosts write; an image whose USER is not root is left alone (`Topology.no_hosts`), since
+                admission took it only because it declares nothing to resolve.
         """
         addresses = await self._addresses_of(members) if topology.linked() else {}
         if topology.linked():

@@ -15,15 +15,18 @@ from flotilla.platform.base import Capabilities
 
 def admission_errors(plan: TrialPlan, caps: Capabilities) -> Iterator[str]:
     """Every way this deployment's capabilities fall short of the plan, per unit first, then the plan as a whole."""
-    topology = network.topology(plan)
+    topology = network.topology(plan, caps)
     for name, unit in sorted(plan.units.items()):
         if unit.non_root_image_user is not None and not caps.non_root_image_user:
             yield f"{name}: deployment requires a root image, but image USER is {unit.non_root_image_user!r}"
-        if unit.non_root_image_user is not None and topology.needs_hosts(name) and not caps.non_root_hosts:
+        if (
+            unit.non_root_image_user is not None
+            and not caps.non_root_hosts
+            and (declared := network.declared_names(plan, topology, name))
+        ):
             yield (
                 f"{name}: deployment cannot write /etc/hosts of a non-root image "
-                f"(USER {unit.non_root_image_user!r}), which {name} needs for "
-                f"{', '.join(sorted(topology.names_of(name)))}"
+                f"(USER {unit.non_root_image_user!r}), which {name} needs for {', '.join(sorted(declared))}"
             )
         if unit.hostname and not caps.hostname:
             yield f"{name}: deployment cannot set hostname {unit.hostname!r} for gethostname()"

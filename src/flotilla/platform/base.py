@@ -202,7 +202,8 @@ class Capabilities:
 
     # Process and identity. A Compose user override does not change the image entrypoint identity.
     non_root_image_user: bool = False
-    #: Writes `/etc/hosts` (peer names, `extra_hosts`) in an instance whose image USER is not root.
+    #: Writes `/etc/hosts` (peer names, `extra_hosts`) in an instance whose image USER is not root. Without it such
+    #: an instance is admitted only when it declares nothing to resolve (`depends_on`, `extra_hosts`) and gets no write.
     non_root_hosts: bool = True
     hostname: bool = False
     # Other Compose requests
