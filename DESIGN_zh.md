@@ -440,7 +440,7 @@ tmpfs 挂载保持现在的形状（大小、权限位、属主），按能力�
 | 网络 | 多实例互连；UDP；按网络隔离；出网形态（`none`/`any`/`allowlist`）；出网能否放开 |
 | 挂载 | 共享卷；命名卷从镜像拷初始内容；tmpfs；只读根；`shm_size` |
 | 安全 | `cap_add`/`cap_drop`；`no-new-privileges`、`seccomp`；`group_add`；`ulimits`；`pids_limit`；`privileged`；各设备（`fuse`、`kvm`、`tun`）分别声明 |
-| 进程与身份 | 镜像 `USER` 非 root；`hostname` 改 `gethostname()` |
+| 进程与身份 | 镜像 `USER` 非 root；在其中写 `/etc/hosts`（`non_root_hosts`）；`hostname` 改 `gethostname()` |
 | 资源 | GPU；`storage_mb`；`os` |
 | 其余 Compose | 命名空间内的 `sysctls`；`dns*`；静态 IP；`memswap_limit` |
 

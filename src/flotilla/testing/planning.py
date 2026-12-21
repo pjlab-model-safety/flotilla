@@ -111,9 +111,13 @@ def plan(
     )
 
 
-def plan_project(project: Project, *, name: str = "t") -> TrialPlan:
-    """Plan a normalized project with the fakes above: admission checks without a task tree."""
-    return plan(HarborTask(name=name, path=Path("."), env_dir=Path("."), project=project, findings=()))
+def plan_project(project: Project, *, name: str = "t", user: str = "0:0") -> TrialPlan:
+    """Plan a normalized project with the fakes above: admission checks without a task tree. `user` is every
+    image's USER."""
+    return plan(
+        HarborTask(name=name, path=Path("."), env_dir=Path("."), project=project, findings=()),
+        configs=FakeConfigs(user=user),
+    )
 
 
 def task_environments(path: Path) -> list[HarborTask]:
