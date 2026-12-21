@@ -713,8 +713,11 @@ the HTTP status and constrained error codes/request IDs, never raw response bodi
   in a non-root image all of it runs as the image user, the one identity the instance can take. A numeric `USER` is
   known at create; a name is read once execd answers, from the image's own `/etc/passwd` (`/etc/group` for
   `user:group`), and a name with no entry fails the instance. Every file written there is owned by the image user,
-  whatever owner was asked for. Such an instance cannot have its `/etc/hosts` written, so a non-root image that
-  needs a name (a network shared with another service, `extra_hosts`) is refused (`Capabilities.non_root_hosts`).
+  whatever owner was asked for. Such an instance cannot have its `/etc/hosts` written, so where the deployment
+  cannot either (`Capabilities.non_root_hosts` false) a non-root image is refused when it declares a name to
+  resolve: a service it `depends_on`, on a network the two share, or `extra_hosts`. One that declares none is
+  admitted and resolves no peer: a database never looks up the application reading it, and nothing looks up the
+  agent's service.
 - OpenSandbox cannot set the service hostname or apply a swap limit; these requests fail admission. It does not
   restart a main process: a service that exits the way Docker would restart voids the run.
 - A foreground command that never started (missing binary, not executable, not in `PATH`) is a definite nonzero exit,

@@ -87,7 +87,7 @@ class Trial:
         self._timings: dict[str, float] = {}
         self._recreated: set[str] = set()
         # Units that must be linked share one placement group; recreated units reuse it.
-        self._topology = network.topology(plan)
+        self._topology = network.topology(plan, platform.caps)
         self._grouped = self._topology.members() if self._topology.linked() else frozenset()
         self._group = str(uuid.uuid4()) if self._grouped else None
         self._specs = {unit: self._spec(unit) for unit in sorted(plan.units)}
