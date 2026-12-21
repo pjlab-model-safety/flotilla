@@ -2,8 +2,8 @@
 
 Runs against `httpx.MockTransport`. Focus: NDJSON event parsing, line-wise output reconstruction, exit
 code/timeout normalization, `env -i` restoring the environment by name only (values go via `envs`), no
-command retries plus an overall deadline, fixed-length multipart upload (avoiding streamed chunking),
-downloading bytes. See REFERENCE.md, the OpenSandbox backend section.
+command retries plus an overall deadline, fixed-length multipart upload (avoiding streamed chunking) retried on a
+transient refusal, downloading bytes. See REFERENCE.md, the OpenSandbox backend section.
 """
 
 from __future__ import annotations
@@ -571,17 +571,63 @@ async def test_write_file_builds_the_body_in_a_thread_and_sends_the_payload_verb
 
 
 @pytest.mark.asyncio
-async def test_write_file_not_retried(clock: ManualClock) -> None:
+async def test_write_file_retries_a_refused_upload_with_the_same_bytes(clock: ManualClock) -> None:
+    # The platform's own fork fails under many requests at once; the same bytes at the same path may be sent again.
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(bytes(request.content))
+        if len(bodies) < 3:
+            return httpx.Response(
+                503,
+                json={
+                    "code": "FILESYSTEM_IDENTITY_UNAVAILABLE",
+                    "message": "fork/exec /proc/self/exe: resource temporarily unavailable",
+                },
+            )
+        return httpx.Response(200)
+
+    await clock.run(_execd(handler, clock).write_file("/f", b"payload", mode=0o644, uid=0, gid=0))
+    assert len(bodies) == 3 and bodies[0] == bodies[1] == bodies[2] and b"payload" in bodies[0]
+
+
+@pytest.mark.asyncio
+async def test_write_file_retries_a_lost_response(clock: ManualClock) -> None:
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(503)
+        if calls == 1:
+            raise httpx.ReadError("reset")
+        return httpx.Response(200)
 
-    with pytest.raises(FlotillaError):
-        await clock.run(_execd(handler, clock).write_file("/f", b"x", mode=0o644, uid=0, gid=0))
-    assert calls == 1  # overwrite is not idempotent
+    await clock.run(_execd(handler, clock).write_file("/f", b"x", mode=0o644, uid=0, gid=0))
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_write_file_does_not_retry_a_path_the_route_refuses(clock: ManualClock) -> None:
+    # A `$NAME` in the target is resolved as a variable the route does not have: a refusal, not a transient fault.
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            500,
+            json={
+                "code": "RUNTIME_ERROR",
+                "message": (
+                    "error resolving target path /x/Main$File. path references undefined environment variables: File"
+                ),
+            },
+        )
+
+    with pytest.raises(FlotillaError) as exc:
+        await clock.run(_execd(handler, clock).write_file("/x/Main$File", b"x", mode=0o644, uid=0, gid=0))
+    assert calls == 1 and exc.value.category is ErrorCategory.INVALID and not exc.value.retryable
+    assert "Main$File" not in str(exc.value)
 
 
 @pytest.mark.asyncio

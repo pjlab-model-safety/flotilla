@@ -613,7 +613,10 @@ HTTP 客户端并显式关闭它们。错误消息保留 HTTP 状态与受限的
   保持未知。拒绝请求的 400（例如 `cwd` 缺失）是确定的 `INVALID` 失败。
 - 只有命令流把 HTTP 409 `CONFLICT` 当作部署方的显式繁忙拒绝（`CommandBusy`）。裸 409、其他状态码以及其他路由上的冲突
   保持原有分类。文件路由对确定拒绝回 500，原因写在消息里（`permission denied`、`already exists`、`is a directory`、
-  `unknown user`、`unknown group` → `INVALID`）；其他一律保持瞬时。
+  `unknown user`、`unknown group`，以及目标路径里带 `$NAME`、路由把它当成自己没有的变量去解析 → `INVALID`）；其他一律
+  保持瞬时。
+- 上传和读取一样是幂等的、会重试：重发的是同样的字节写到同一路径（`O_TRUNC`），所以 503（平台自己的 `fork` 失败、
+  `resource temporarily unavailable`，同时请求多的时候出现）或响应丢失都会按传输层的退避重发。命令仍然不重试。
 - 平台在沙盒能接受请求之前就报告 `Running`；实例第一次使用时最多花 30 s 等 execd `GET /ready`，每个实例一次。状态
   读取、输出读取与停止确认不等待。
 - 请求经过 `/v1/sandboxes/{id}/proxy/{port}`。已删除的沙盒得到纯文本 `404 sandbox route not found`（not_found），
