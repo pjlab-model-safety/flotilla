@@ -21,6 +21,7 @@ import httpx
 import pytest
 
 from flotilla.platform.base import ErrorCategory, ExecOutcomeUnknown, FlotillaError, ProcessSpec
+from flotilla.platform.opensandbox.base import USER_BUSYBOX
 from flotilla.platform.opensandbox.execd import (
     BUSYBOX,
     Execd,
@@ -29,6 +30,7 @@ from flotilla.platform.opensandbox.execd import (
     fold_exec,
     identity_prefix,
     multipart_upload,
+    named_identity,
     parse_events,
 )
 from flotilla.platform.opensandbox.http import Http, RetryPolicy
@@ -200,6 +202,53 @@ def test_names_sh_cannot_reference_travel_under_aliases() -> None:
     body = command_body(_proc(("true",), env={"K": "1", "discovery.type": "single-node"}), background=False)
     assert body["envs"] == {"K": "1", "FLOTILLA_ENV_0": "single-node"}
     assert "single-node" not in json.dumps(body["argv"])  # values only in envs
+
+
+def test_management_commands_run_as_the_instance_image_user_through_its_busybox() -> None:
+    """A non-root image: flotilla's own commands (`as_image_user`) take the image user's identity and the
+    BusyBox under /tmp; the service's own commands keep their identity and only follow the BusyBox."""
+    proc = ProcessSpec((BUSYBOX, "stat", "/x"), 0, 0, "/", {}, 5.0, as_image_user=True)
+    body = command_body(proc, background=False, identity=(1000, 0), busybox=USER_BUSYBOX)
+    assert (body["uid"], body["gid"]) == (1000, 0)
+    assert body["argv"] == wrap_argv((USER_BUSYBOX, "stat", "/x"), [], busybox=USER_BUSYBOX)
+    assert body["argv"][0] == USER_BUSYBOX and f"exec {USER_BUSYBOX} env -i" in body["argv"][3]
+    workload = command_body(_proc(("true",)), background=True, identity=(1000, 0), busybox=USER_BUSYBOX)
+    assert (workload["uid"], workload["gid"]) == (1000, 1000)
+    assert workload["argv"][0] == USER_BUSYBOX
+    with pytest.raises(FlotillaError, match="image user is not known"):
+        command_body(proc, background=False, identity=None, busybox=USER_BUSYBOX)
+
+
+@pytest.mark.parametrize(
+    ("user", "group", "passwd", "groups", "identity"),
+    [
+        ("appuser", "", "root:x:0:0::/root:/bin/sh\nappuser:x:1000:1000::/home/appuser:/bin/sh\n", "", (1000, 1000)),
+        ("1000", "", "", "", (1000, 0)),
+        ("1000", "1000", "", "", (1000, 1000)),
+        ("1000", "appgroup", "", "appgroup:x:1001:\n", (1000, 1001)),
+        (
+            "appuser",
+            "appgroup",
+            "appuser:x:1000:1000::/home/appuser:/bin/sh\n",
+            "appgroup:x:1001:\n",
+            (1000, 1001),
+        ),
+        ("appuser", "1001", "appuser:x:1000:1000::/home/appuser:/bin/sh\n", "", (1000, 1001)),
+    ],
+)
+def test_named_identity_follows_docker(
+    user: str, group: str, passwd: str, groups: str, identity: tuple[int, int]
+) -> None:
+    assert named_identity(user, group, passwd, groups) == identity
+
+
+def test_named_identity_refuses_a_missing_entry() -> None:
+    passwd = "root:x:0:0::/root:/bin/sh\n"
+    with pytest.raises(FlotillaError, match=r"image USER user 'appuser' is not in the image's /etc/passwd") as exc:
+        named_identity("appuser", "", passwd, "")
+    assert exc.value.category is ErrorCategory.INVALID
+    with pytest.raises(FlotillaError, match=r"image USER group 'appgroup' is not in the image's /etc/group"):
+        named_identity("1000", "appgroup", passwd, "other:x:1002:\n")
 
 
 # ───────────────────────────── Pure functions: multipart encoding ─────────────────────────────
@@ -667,6 +716,19 @@ async def test_system_file_encoded_exec_is_byte_exact(clock: ManualClock, path: 
 
 
 @pytest.mark.asyncio
+async def test_system_file_is_read_as_the_image_user_in_a_non_root_instance(clock: ManualClock) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert (body["uid"], body["gid"]) == (1000, 0)
+        assert body["argv"][0] == USER_BUSYBOX and body["argv"][-3:-1] == [USER_BUSYBOX, "base64"]
+        return httpx.Response(200, text=_sse('{"type":"execution_complete"}'))
+
+    client = httpx.AsyncClient(base_url="http://execd.test", transport=httpx.MockTransport(handler))
+    execd = Execd(Http(client, clock, RetryPolicy(attempts=3)), CURRENT, identity=(1000, 0), busybox=USER_BUSYBOX)
+    assert await clock.run(execd.read_file("/etc/hosts")) == b""
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("encoded", ["not-base64!", "YQ", "YQ==junk", "AAAA" * 349527])
 async def test_system_file_rejects_invalid_or_oversized_encoding(clock: ManualClock, encoded: str) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
@@ -762,12 +824,8 @@ async def test_execution_output_is_bounded_without_fabricating_exit(clock: Manua
 
 
 @pytest.mark.parametrize("background", [False, True])
-def test_home_defaults_follow_execution_user_and_preserve_overrides(
-    background: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_home_defaults_follow_execution_user_and_preserve_overrides(background: bool, tmp_path: Path) -> None:
     """Execute the wire command, with passwd/id fixtures standing in for the sandbox."""
-    import flotilla.platform.toolkit.command as command_module
-
     uid_file = tmp_path / "uid"
     passwd = tmp_path / "passwd"
     passwd.write_text("root:x:0:0::/root:/bin/sh\nagent:x:1000:1000::/home/agent:/bin/sh\n")
@@ -782,12 +840,11 @@ def test_home_defaults_follow_execution_user_and_preserve_overrides(
         "os.execv(exe, [exe, *args])\n"
     )
     bb.chmod(0o755)
-    monkeypatch.setattr(command_module, "BUSYBOX", str(bb))
 
     def execute(uid: int, explicit: dict[str, str] | None = None) -> dict[str, str]:
         uid_file.write_text(str(uid))
         proc = ProcessSpec(("/usr/bin/env", "-0"), uid, uid, "/", explicit or {}, 10)
-        body = command_body(proc, background=background)
+        body = command_body(proc, background=background, busybox=str(bb))
         result = subprocess.run(
             body["argv"],
             env={"HOME": "/daemon-home", "EXECD_ACCESS_TOKEN": "must-not-leak", **body.get("envs", {})},
