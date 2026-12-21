@@ -68,6 +68,7 @@ class Monitor:
         self._lost: FlotillaError | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._retired: set[str] = set()
+        self._restarting: set[str] = set()
 
     def retire(self, unit: str) -> None:
         """Stop monitoring a service deliberately terminated by its resource owner: its disappearance must not
@@ -75,6 +76,17 @@ class Monitor:
         if unit not in self._handles:
             raise KeyError(unit)
         self._retired.add(unit)
+
+    def restarting(self, unit: str) -> None:
+        """The resource owner is restarting the service (`Manager.restart`): its main process exits on purpose and
+        a new one starts, so checks skip the unit until `restarted`, after their in-flight reads return."""
+        if unit not in self._handles:
+            raise KeyError(unit)
+        self._restarting.add(unit)
+
+    def restarted(self, unit: str) -> None:
+        """The restart ended, successfully or not: checks judge the unit again."""
+        self._restarting.discard(unit)
 
     @property
     def lost(self) -> FlotillaError | None:
@@ -159,12 +171,13 @@ class Monitor:
         readings = dict(zip(units, await run_all(self._probe_one(u) for u in units), strict=True))
         if self._lost is not None:
             return self._lost
-        # The check-side retirement drop point: a unit retired before or while its probe was in flight is
-        # skipped entirely (see retire()). A failed query of a live unit is raised: health is unconfirmed.
+        # The check-side drop point: a unit retired or restarting before or while its probe was in flight is
+        # skipped entirely (see retire() and restarting()). A failed query of a live unit is raised: health is
+        # unconfirmed.
         probes: dict[str, UnitProbe] = {}
         failure: FlotillaError | None = None
         for unit, reading in readings.items():
-            if unit in self._retired:
+            if unit in self._retired or unit in self._restarting:
                 continue
             if isinstance(reading, FlotillaError):
                 if failure is None:

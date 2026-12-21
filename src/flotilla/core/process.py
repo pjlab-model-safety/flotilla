@@ -11,6 +11,7 @@ from flotilla.models.plan import Condition, Healthcheck, TrialPlan, Unit
 from flotilla.platform.base import (
     Clock,
     ErrorCategory,
+    ExecOutcomeUnknown,
     ExecResult,
     FlotillaError,
     InstanceHandle,
@@ -54,6 +55,23 @@ async def launch(platform: Platform, handle: InstanceHandle, service: str) -> No
         await platform.start(handle)
     except FlotillaError as exc:
         raise _infra(service, exc) from exc
+
+
+async def restart(platform: Platform, clock: Clock, handle: InstanceHandle, service: str, unit: Unit) -> None:
+    """`docker restart`: stop everything in the instance (3.3.2), then start the main process again and wait for
+    its healthcheck as at first start. A unit without a command is only stopped. The caller keeps the monitor from
+    judging the main process's exit meanwhile."""
+    try:
+        await platform.stop(handle)
+    except ExecOutcomeUnknown:
+        raise
+    except FlotillaError as exc:
+        raise _infra(service, exc) from exc
+    if unit.command is None:
+        return
+    await launch(platform, handle, service)
+    if unit.healthcheck is not None:
+        await wait_healthy(platform, clock, handle, service, unit, started_at=clock.monotonic())
 
 
 async def tail(platform: Platform, handle: InstanceHandle, nbytes: int = TAIL_BYTES) -> str:

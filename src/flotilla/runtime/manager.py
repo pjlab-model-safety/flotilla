@@ -20,6 +20,7 @@ from flotilla.config import PlatformConfig
 from flotilla.core import labels, network
 from flotilla.core.admission import admission_errors
 from flotilla.core.deletion import Deleter
+from flotilla.core.process import restart as restart_process
 from flotilla.core.reaper import Reaper
 from flotilla.core.runtime import Monitor
 from flotilla.core.trial import Ready, Trial
@@ -29,6 +30,7 @@ from flotilla.platform.base import (
     Clock,
     ErrorCategory,
     ExecAttempt,
+    ExecOutcomeUnknown,
     ExternalPolicy,
     FlotillaError,
     InstanceHandle,
@@ -348,7 +350,7 @@ class Manager:
                             task.cancel()
                         if operations:
                             await asyncio.gather(*operations, return_exceptions=True)
-                        try:  # as `docker compose down`: stop the main process, then delete
+                        try:  # as `docker compose down`: stop everything, then delete
                             await self.platform.stop(handle)
                         except FlotillaError as exc:
                             log.warning("%s: main process stop failed, deleting anyway: %s", service, exc)
@@ -370,6 +372,35 @@ class Manager:
             task.add_done_callback(retrieve)
             run.terminations[service] = task
         await asyncio.shield(run.terminations[service])
+
+    async def restart(self, eid: str, service: str) -> None:
+        """Stop everything in the service's instance and start its main process again, waiting for its healthcheck
+        as at first start (`core.process.restart`); nothing a script or an Actor started survives it. The monitor
+        skips the service meanwhile. A stop of unknown outcome gives the environment up."""
+        run = self.get(eid, service)
+        if service not in run.plan.units:
+            raise KeyError(service)
+        assert run.ready is not None
+        handle = run.ready.handles[service]
+        unit = run.plan.units[service]
+
+        async def execute(current: Run) -> None:
+            monitor = current.monitor
+            if monitor is not None:
+                monitor.restarting(service)
+            try:
+                await restart_process(self.platform, self.clock, handle, service, unit)
+            except ExecOutcomeUnknown:
+                await self.release(eid)
+                raise
+            finally:
+                if monitor is not None:
+                    monitor.restarted(service)
+
+        def interrupted() -> FlotillaError:
+            return ExecOutcomeUnknown("environment was interrupted during the restart")
+
+        await self.operation(eid, service, execute, interrupted)
 
     async def cancel_execution(self, eid: str, handle: InstanceHandle, attempt: ExecAttempt) -> None:
         run = self.runs.get(eid)
