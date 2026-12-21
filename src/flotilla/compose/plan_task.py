@@ -219,9 +219,9 @@ def _meta(service: str, svc: Service, configs: ImageConfigSource) -> tuple[str, 
     Compose `user` sets the process identity; admission still needs the image USER. A named process identity
     is refused rather than resolved: resolving it meant creating a container from the image and reading its
     `/etc/passwd`, which made planning a task require a Docker daemon and a full image pull for two numbers.
-    A task that needs a specific identity writes it numerically. The image USER itself is passed on as declared:
-    a backend that runs its own commands as that user (`non_root_image_user`) resolves a name once the
-    instance exists.
+    A task that needs a specific identity writes it numerically. The image USER itself is passed on as declared
+    (`non_root_image_user`): a backend whose exec daemon inherits it sends no identity for such an instance,
+    so the daemon's own, the image user's, is taken whatever Compose `user` says.
     """
     if svc.image is None:
         raise PlanError(f"service {service} declares no image")

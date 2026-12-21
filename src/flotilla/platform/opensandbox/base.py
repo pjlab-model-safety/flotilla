@@ -29,7 +29,7 @@ from flotilla.platform.base import (
     SharedVolume,
     TaskDevice,
 )
-from flotilla.platform.opensandbox.execd import GROUP_FILE, PASSWD_FILE, Execd, named_identity
+from flotilla.platform.opensandbox.execd import Execd
 from flotilla.platform.pacing import Gated
 from flotilla.platform.toolkit import BUSYBOX, busybox_binary
 
@@ -104,7 +104,8 @@ class _Unit:
     privileged: bool = False
     declared: bool = False  # create declared the owner of the mount directories the platform makes
     image_user: str | None = None  # the image USER when it is not root: the identity everything flotilla runs here has
-    identity: tuple[int, int] | None = (0, 0)  # that identity; None until a named USER is read from the image's passwd
+    identity: tuple[int, int] | None = (0, 0)  # (0, 0) for a root image; None for a non-root one, whose daemon has
+    # one identity, its own, sent with no request (`Execd`)
     busybox: str = BUSYBOX  # where flotilla's BusyBox is written in this instance
 
 
@@ -176,37 +177,18 @@ class _State(ABC):
     async def _tool(self, iid: str) -> None:
         """Write BusyBox into the instance before its first command: every command runs through it
         (`Execd` wraps argv in `busybox env -i`), and the image need not ship one. Two file requests, once, as
-        the instance's image user, into the directory that user can write."""
+        the instance's image user (a non-root daemon's own identity, root's in a root image), into the directory
+        that user can write."""
         if iid in self._tooled or not (await self._unit_of(iid)).tools:
             return
         async with self._tool_locks.setdefault(iid, asyncio.Lock()):
             if iid in self._tooled:
                 return
             execd = await self._execd_of(iid)
-            uid, gid = await self._identity_of(iid)
             data = await owned_io(busybox_binary)
-            await execd.make_dir(posixpath.dirname(execd.busybox), mode=0o755, uid=uid, gid=gid)
-            await execd.write_file(execd.busybox, data, mode=0o755, uid=uid, gid=gid)
+            await execd.make_dir(posixpath.dirname(execd.busybox), mode=0o755, uid=0, gid=0)
+            await execd.write_file(execd.busybox, data, mode=0o755, uid=0, gid=0)
             self._tooled.add(iid)
-
-    async def _identity_of(self, iid: str) -> tuple[int, int]:
-        """The identity flotilla's own work runs as in this instance: (0, 0) for a root image, the image USER
-        otherwise. A numeric USER is known from the create; a name is read once execd answers, from the image's
-        own `/etc/passwd` (and `/etc/group` for `user:group`) through the default-identity download. The result
-        is kept with the instance's record."""
-        unit = await self._unit_of(iid)
-        if unit.identity is not None:
-            return unit.identity
-        assert unit.image_user is not None  # only a named image USER leaves the identity open at create
-        user, _, group = unit.image_user.partition(":")
-        execd = self._execd_on(self._execd_http, iid, unit)
-        passwd = (await execd.read_file(PASSWD_FILE)).decode("utf-8", errors="replace")
-        groups = ""
-        if group and not group.isdigit():
-            groups = (await execd.read_file(GROUP_FILE)).decode("utf-8", errors="replace")
-        identity = named_identity(user, group, passwd, groups)
-        self._units[iid] = replace(unit, identity=identity)
-        return identity
 
     def _forget(self, iid: str) -> None:
         self._tooled.discard(iid)
@@ -225,17 +207,13 @@ class _State(ABC):
         """The instance's execd, over the workload pool for user commands and the maintenance pool otherwise.
 
         With `wait`, the first request to an instance through either pool is held back until execd answers
-        (`_await_execd`), once per instance; the wait itself goes over the maintenance pool. With `wait` the
-        instance's image-user identity is resolved too (`_identity_of`). Stop confirmation (`status`, `output`,
-        `stop_process`) pass `wait=False`: they must answer even when execd does not.
+        (`_await_execd`), once per instance; the wait itself goes over the maintenance pool. Stop confirmation
+        (`status`, `output`, `stop_process`) pass `wait=False`: they must answer even when execd does not.
         """
         unit = await self._unit_of(iid)
-        if wait:
-            if iid not in self._ready:
-                await self._await_execd(self._execd_on(self._execd_http, iid, unit))
-                self._ready.add(iid)
-            await self._identity_of(iid)
-            unit = await self._unit_of(iid)
+        if wait and iid not in self._ready:
+            await self._await_execd(self._execd_on(self._execd_http, iid, unit))
+            self._ready.add(iid)
         factory = self._workload_http if workload else self._execd_http
         return self._execd_on(factory, iid, unit)
 
