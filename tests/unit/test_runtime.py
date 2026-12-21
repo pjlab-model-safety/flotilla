@@ -335,6 +335,29 @@ async def test_check_restart_policy_exit(
 
 
 @pytest.mark.asyncio
+async def test_check_skips_a_service_while_it_is_restarted(platform: FakePlatform, clock: ManualClock) -> None:
+    # The owner restarts a service: its main process exits on purpose and a new one starts. A check in between
+    # does not void the sample; once the restart ended, the new process is judged like any other.
+    monitor, handles, pids = await _ready(platform, clock, _plan(web=_unit("always"), main=_unit()))
+    monitor.restarting("web")
+    platform.finish_process(handles["web"].iid, pids["web"], 0)
+    assert await clock.run(monitor.check()) is None
+    await platform.start(handles["web"])
+    monitor.restarted("web")
+    assert await clock.run(monitor.check()) is None
+    monitor.restarting("web")  # a restart that fails leaves the process exited: judged again once it ended
+    again = platform.main_pid(handles["web"].iid)
+    assert again is not None
+    platform.finish_process(handles["web"].iid, again, 1)
+    monitor.restarted("web")
+    err = await clock.run(monitor.check())
+    assert isinstance(err, FlotillaError) and (err.category, err.service) == (ErrorCategory.SERVICE, "web")
+    with pytest.raises(KeyError):
+        monitor.restarting("sidecar")
+    await monitor.stop()
+
+
+@pytest.mark.asyncio
 async def test_business_process_exit_without_restart_is_not_lost(platform: FakePlatform, clock: ManualClock) -> None:
     # A main process exit is in-task behavior (possibly caused by the agent), not an infrastructure failure.
     monitor, handles, pids = await _ready(platform, clock, _plan())

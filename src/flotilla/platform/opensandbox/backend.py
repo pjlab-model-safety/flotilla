@@ -36,7 +36,9 @@ class OpenSandboxBackend:
         net = settings.network
         # What `compile_policy` can express: `any` only on a cidr link that knows the platform's own ranges.
         forms = {"none", "allowlist"} | ({"any"} if net.link == "cidr" and net.platform_cidrs else set())
-        caps = replace(caps, external_forms=frozenset(forms), non_root_image_user=True, non_root_hosts=False)
+        caps = replace(
+            caps, external_forms=frozenset(forms), non_root_image_user=True, non_root_hosts=False, stop_signal=True
+        )
         caps = FilesystemSettings(settings.filesystem_protocol).capabilities(caps)
         return replace(caps, combination_errors=combination_errors)
 

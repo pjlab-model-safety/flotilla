@@ -323,7 +323,7 @@ create ──► created ──start──► running ──(主进程退出)─
 | `start(handle)` | 启动主进程 |
 | `state(handle)` / `list(labels)` | `created`、`running`、`exited(code)`、`gone`，附平台给的原因 |
 | `logs(handle, nbytes)` | 主进程的合并输出末尾 |
-| `stop(handle)` | 按 `stop_signal` 停主进程，超过 `stop_grace_period` 强杀 |
+| `stop(handle)` | 像容器的 stop 一样停掉实例里除后端自己进程之外的一切：先发 `stop_signal`，超过 `stop_grace_period` 强杀；之后再 `start` 就是重启。返回即确认停了 |
 | `delete(handle)` | 删实例 |
 | `renew(handle, until)` | 续租；没有 TTL 的后端是空操作 |
 
@@ -370,11 +370,12 @@ agent 进程。
    - *发出前被拒*：确定什么都没执行（繁忙、限流、配额），core 可以再发；
    - *结果未知*：可能已经执行了。core 不重放、不据此给分，这个环境作废；
    - *结果已知*：返回 `Result`。
-4. **停是确认过的。** `stop` 返回即表示进程已经退出；确认不了就报错，core 把环境作废。
-   取消一个前台调用时同样先确认停了再返回。
-5. **停的范围是整棵进程树。** 超时、`stop`、取消都作用于命令及它派生的全部进程。脱离进程组的
-   后台进程不在此列：`shared` 判分本来就容忍 Actor 留下的进程影响现场，需要干净现场的任务用
-   `separate`，那里 Actor 的服务在取证前整个删除。
+4. **停是确认过的。** `stop` 返回即表示实例里除后端自己进程之外的一切都已结束；确认不了就报错，
+   core 把环境作废。取消一个前台调用时同样先确认停了再返回。
+5. **停的范围是整棵进程树。** 超时和取消作用于命令及它派生的全部进程，脱离进程组的后台进程不在此列。
+   `stop` 覆盖整个实例：主进程、它的脚本和 Actor 起的进程，不管跑到了哪个会话。`shared` 判分本来就
+   容忍 Actor 留下的进程影响现场；需要干净现场的任务在 `setup.py` 或 `verify.py` 里调服务的 `restart`
+   （`stop`，再 `start` 并等它的健康检查，见 6.1），或者用 `separate`，那里 Actor 的服务在取证前整个删除。
 6. **找不到记录报 `lost`。** 后端丢了进程记录时如实报告，core 把环境判为丢失。
 7. 单条命令的长度、输出大小等平台限制由后端吸收（分块、截断并标记）或在 `Capabilities` 里声明。
 
@@ -983,8 +984,8 @@ import 契约保证的是层图，不是模块路径。1.0 之前 minor 版本�
 - **create 不幂等、不重试。** `spec.labels` 必须能被 `list` 过滤出来；create 响应丢失就靠它找回。句柄只能存
   实例标识，其它东西要能由标识重建。
 - **状态归一。** `PENDING`（还不能执行）、`RUNNING`、`TERMINAL`、`UNKNOWN`；原生状态写进 `reason`。
-- **created 时文件通道可用**，`start` 才起主进程；`state` 如实反映主进程（丢了报 `gone`）；`stop` 按
-  `stop_signal`，超 `stop_grace_s` 强杀，返回即确认停了。
+- **created 时文件通道可用**，`start` 才起主进程；`state` 如实反映主进程（丢了报 `gone`）；`stop` 停掉
+  实例里除后端自己进程之外的全部进程，先 `stop_signal`、超 `stop_grace_s` 强杀，返回即确认停了。
 - **执行语义。** 精确 argv、uid:gid、cwd、完整 env；超时是命令的结果（确认停止后 `timed_out=True`），确认不了
   报 `ExecOutcomeUnknown`；已发出的命令永不重放；`attempt` 要如实记 `sent` 与 `command_id`。
 - **文件语义。** 实例的 `FileRoot` 以 `/` 为根，是 core、flow、判分 SDK 唯一的文件接口；写入的产物属主是调用方

@@ -26,6 +26,7 @@ from flotilla.core.reaper import Reaper
 from flotilla.platform.base import (
     Capabilities,
     ErrorCategory,
+    ExecOutcomeUnknown,
     ExecResult,
     ExternalPolicy,
     FlotillaError,
@@ -46,8 +47,10 @@ from flotilla.platform.opensandbox import OpenSandboxPlatform, StorageSettings, 
 from flotilla.platform.opensandbox.base import EXECD_TOKEN_HEADER, MANAGED_CREATE_FIELDS, USER_BUSYBOX
 from flotilla.platform.opensandbox.execd import BUSYBOX
 from flotilla.platform.opensandbox.filesystem import SHM_SIZE_EXTENSION, UPSTREAM_FILESYSTEM, FilesystemSettings
+from flotilla.platform.opensandbox.main import SPARED_PROCESSES
 from flotilla.platform.opensandbox.network import NetworkSettings
 from flotilla.platform.toolkit import TRANSFER_LIMIT_BYTES
+from flotilla.platform.toolkit.processes import CLEAR_PROCESSES
 from flotilla.testing.platform import ManualClock
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -1702,6 +1705,111 @@ async def test_a_named_image_user_missing_from_the_image_is_invalid(clock: Manua
     with pytest.raises(FlotillaError, match="image USER user 'appuser' is not in the image's /etc/passwd") as exc:
         await clock.run(seen.platform.exec(handle, _true(1000, 1000)))
     assert exc.value.category is ErrorCategory.INVALID and not seen.files
+
+
+# ───────────────────────────── stop: everything but the platform's own processes ─────────────────────────────
+
+
+def _stop_platform(
+    clock: ManualClock, caps: Capabilities, answer: Callable[[httpx.Request], httpx.Response]
+) -> OpenSandboxPlatform:
+    """A platform over one instance (`sb-1`) whose execd answers `/command` with `answer(request)`."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sandboxes" and request.method == "POST":
+            return httpx.Response(200, json={"id": "sb-1"})
+        if path.endswith("/ready"):
+            return httpx.Response(200)
+        if path.endswith("/command"):
+            return answer(request)
+        return httpx.Response(200, json={})
+
+    return _platform(handler, clock, caps=caps)
+
+
+def _exits(code: int, *lines: str) -> httpx.Response:
+    """execd's stream for a foreground command that printed `lines` and ended with `code`."""
+    events = [json.dumps({"type": "stdout", "text": f"{line}\n"}) for line in lines]
+    events.append(json.dumps({"type": "error", "error": {"ename": "CommandExecError", "evalue": str(code)}}))
+    return httpx.Response(200, content="".join(f"{event}\n\n" for event in events).encode())
+
+
+def _clear_command(argv: list[str]) -> list[str]:
+    """The clear script's own arguments: from the BusyBox it runs through (`$0`) to its last parameter."""
+    [at] = [i for i, arg in enumerate(argv) if arg == CLEAR_PROCESSES]
+    return argv[at + 1 :]
+
+
+@pytest.mark.asyncio
+async def test_stop_clears_the_instance_through_its_busybox_sparing_the_platform(
+    clock: ManualClock, caps: Capabilities
+) -> None:
+    """One foreground command as root ends everything but PID 1 and the platform's own processes, with the
+    service's signal, `KILL` after its grace period, and bounded by both."""
+    seen = _NonRoot(clock, caps)
+    main = MainProcess(("serve",), 0, 0, "/app", {}, stop_signal="SIGUSR1", stop_grace_s=1.0)
+    spec = dataclasses.replace(_spec("web"), entrypoint=(), main=main)
+    handle = await clock.run(seen.platform.create(spec))
+    await clock.run(seen.platform.stop(handle))
+    assert seen.requests[-1] == ("POST", "/command")  # after the BusyBox is placed once
+    [body] = seen.bodies
+    assert not body.get("background") and (body["uid"], body["gid"]) == (0, 0)
+    assert body["timeout"] == 61_000  # the grace period, the sweeps after the kill, and execd's own slack
+    argv = body["argv"]
+    assert argv[0] == BUSYBOX
+    [at] = [i for i, arg in enumerate(argv) if arg == CLEAR_PROCESSES]
+    assert argv[at - 3 : at] == [BUSYBOX, "sh", "-c"]
+    assert _clear_command(argv) == [BUSYBOX, "5", "USR1", SPARED_PROCESSES, "0.2", "50"]
+
+
+@pytest.mark.asyncio
+async def test_stop_of_a_non_root_image_clears_as_its_image_user(clock: ManualClock, caps: Capabilities) -> None:
+    """The image user is the only identity there: the command is its own, through the BusyBox placed for it. The
+    platform's processes, which run as root, cannot be signalled by it: they are spared by name before that."""
+    seen = _NonRoot(clock, caps)
+    main = MainProcess(("serve",), 1000, 1000, "/app", {}, stop_signal="SIGINT", stop_grace_s=0.5)
+    spec = dataclasses.replace(_spec("web"), entrypoint=(), main=main, non_root_image_user="1000")
+    handle = await clock.run(seen.platform.create(spec))
+    await clock.run(seen.platform.stop(handle))
+    body = seen.bodies[-1]
+    assert (body["uid"], body["gid"]) == (1000, 0)
+    assert body["argv"][0] == USER_BUSYBOX and body["timeout"] == 60_500
+    [at] = [i for i, arg in enumerate(body["argv"]) if arg == CLEAR_PROCESSES]
+    assert body["argv"][at - 3 : at] == [USER_BUSYBOX, "sh", "-c"]
+    assert _clear_command(body["argv"]) == [USER_BUSYBOX, "3", "INT", SPARED_PROCESSES, "0.2", "50"]
+
+
+@pytest.mark.asyncio
+async def test_stop_of_an_instance_without_a_command_uses_composes_defaults(
+    clock: ManualClock, caps: Capabilities
+) -> None:
+    seen = _NonRoot(clock, caps)
+    handle = await clock.run(seen.platform.create(dataclasses.replace(_spec("web"), entrypoint=())))
+    await clock.run(seen.platform.stop(handle))
+    body = seen.bodies[-1]
+    assert _clear_command(body["argv"]) == [BUSYBOX, "50", "TERM", SPARED_PROCESSES, "0.2", "50"]
+    assert body["timeout"] == 70_000
+
+
+@pytest.mark.asyncio
+async def test_stop_that_cannot_be_confirmed_is_an_unknown_outcome(clock: ManualClock, caps: Capabilities) -> None:
+    platform = _stop_platform(clock, caps, lambda request: _exits(1, "outlived the kill: 4190002"))
+    main = MainProcess(("serve",), 0, 0, "/", {})
+    handle = await clock.run(platform.create(dataclasses.replace(_spec("web"), entrypoint=(), main=main)))
+    with pytest.raises(ExecOutcomeUnknown) as error:
+        await clock.run(platform.stop(handle))
+    assert "outlived the kill: 4190002" in str(error.value)
+    assert error.value.category is ErrorCategory.TRANSIENT and not error.value.retryable
+
+
+@pytest.mark.asyncio
+async def test_stop_of_a_deleted_instance_is_not_found(clock: ManualClock, caps: Capabilities) -> None:
+    platform = _stop_platform(clock, caps, lambda request: ROUTE_NOT_FOUND)
+    handle = await clock.run(platform.create(dataclasses.replace(_spec("web"), entrypoint=())))
+    with pytest.raises(FlotillaError) as error:
+        await clock.run(platform.stop(handle))
+    assert error.value.category is ErrorCategory.NOT_FOUND and not isinstance(error.value, ExecOutcomeUnknown)
 
 
 # ───────────────────────────── start: volumes writable by their writers ─────────────────────────────

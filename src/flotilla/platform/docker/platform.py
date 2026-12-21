@@ -57,7 +57,14 @@ from flotilla.platform.docker.api import DockerApi, Entry, container_path, link_
 from flotilla.platform.docker.commands import Commands, within
 from flotilla.platform.docker.network import Networks
 from flotilla.platform.pacing import Gated
-from flotilla.platform.toolkit import BUSYBOX, InstanceRoot, busybox_binary
+from flotilla.platform.toolkit import (
+    BUSYBOX,
+    SPARE_NONE,
+    STOP_MARGIN_S,
+    InstanceRoot,
+    busybox_binary,
+    clear_argv,
+)
 
 EXPIRES = "/.flotilla/expires"
 #: The container's own process: wait for the expiry in `EXPIRES`, re-read every 30 s so `renew` takes effect, then
@@ -361,19 +368,25 @@ class DockerPlatform:
         return b"" if command is None else await self._commands.output(handle.iid, command, nbytes=nbytes)
 
     async def stop(self, handle: InstanceHandle) -> None:
-        main = self._record(handle.iid).main
+        """Ends everything in the container but its own process (the placeholder), `stop_signal` first and `KILL`
+        once `stop_grace_s` has passed, as `docker stop` ends them all: nothing the service, its scripts or an
+        Actor started outlives it, whatever session it moved to. A stop that cannot be confirmed raises
+        `ExecOutcomeUnknown`."""
+        main = self._record(handle.iid).main or MainProcess((), 0, 0, "/", {})  # no command: Compose's defaults
         command = self._mains.get(handle.iid)
-        if main is None or command is None:
-            return
-        stopped = await self._commands.stop(
-            handle.iid,
-            command,
-            signal=main.stop_signal,
-            grace=main.stop_grace_s,
-            timeout=self._confirm_timeout_s,
-        )
-        if not stopped:
-            raise ExecOutcomeUnknown("main process could not be confirmed stopped", command_id=command)
+        try:
+            result = await self._commands.plain(
+                handle.iid,
+                clear_argv(busybox=BUSYBOX, signal=main.stop_signal, grace_s=main.stop_grace_s, own=SPARE_NONE),
+                timeout_s=main.stop_grace_s + STOP_MARGIN_S,
+            )
+        except FlotillaError as exc:
+            if exc.category is ErrorCategory.NOT_FOUND:  # a deleted container is stopped
+                raise
+            raise ExecOutcomeUnknown(f"stop could not be confirmed: {exc}", command_id=command) from exc
+        if result.exit_code != 0:
+            detail = (result.stdout + result.stderr).decode(errors="replace").strip()[-300:] or "no answer"
+            raise ExecOutcomeUnknown(f"stop could not be confirmed: {detail}", command_id=command)
 
     async def delete(self, iid: str) -> None:
         await self._delete_gate.acquire()

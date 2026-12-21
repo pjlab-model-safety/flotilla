@@ -350,7 +350,7 @@ create ──► created ──start──► running ──(main process exits)
 | `start(handle)` | Start the main process |
 | `state(handle)` / `list(labels)` | `created`, `running`, `exited(code)`, `gone`, with the reason the platform gives |
 | `logs(handle, nbytes)` | The end of the main process's combined output |
-| `stop(handle)` | Stop the main process with `stop_signal`, killing it after `stop_grace_period` |
+| `stop(handle)` | Stop everything in the instance but the backend's own processes, as a container's stop ends them all: `stop_signal` first, a kill after `stop_grace_period`; `start` afterwards is a restart. Returns once the stop is confirmed |
 | `delete(handle)` | Delete the instance |
 | `renew(handle, until)` | Renew; a no-op on a backend without TTL |
 
@@ -402,11 +402,14 @@ The backend must guarantee:
    - *outcome unknown*: it may already have run. core does not replay it and does not grade from it; the environment
      is voided;
    - *outcome known*: a `Result` comes back.
-4. **A stop is confirmed.** `stop` returning means the process has exited; when that cannot be confirmed it raises,
-   and core voids the environment. Cancelling a foreground call likewise confirms the stop before returning.
-5. **A stop covers the whole process tree.** Timeout, `stop` and cancellation act on the command and every process it
-   forked. A background process that escaped the process group is not covered: `shared` grading already tolerates
-   what an Actor's leftover processes do to the scene, and a task that needs a clean scene uses `separate`, where the
+4. **A stop is confirmed.** `stop` returning means everything in the instance but the backend's own processes has
+   ended; when that cannot be confirmed it raises, and core voids the environment. Cancelling a foreground call
+   likewise confirms the stop before returning.
+5. **A stop covers the whole process tree.** Timeout and cancellation act on the command and every process it forked;
+   a background process that escaped the process group is not covered by those. `stop` covers the whole instance: the
+   main process, what its scripts and an Actor started, whatever session it moved to. `shared` grading still tolerates
+   what an Actor's leftover processes do to the scene; a task that needs a clean scene calls a service's `restart`
+   (`stop`, then `start` and its healthcheck, 6.1) from `setup.py` or `verify.py`, or uses `separate`, where the
    Actor's services are deleted entirely before collection.
 6. **A missing record reports `lost`.** When the backend has lost a process record it says so, and core declares the
    environment lost.
@@ -1085,8 +1088,8 @@ Each protocol file's docstring is authoritative; these are the shared requiremen
 - **State normalization.** `PENDING` (not yet executable), `RUNNING`, `TERMINAL`, `UNKNOWN`; the native state goes
   into `reason`.
 - **The file channel works at `created`**, and only `start` starts the main process; `state` reflects the main
-  process truthfully (a loss reports `gone`); `stop` uses `stop_signal`, kills after `stop_grace_s`, and returning
-  means the stop is confirmed.
+  process truthfully (a loss reports `gone`); `stop` ends every process in the instance but the backend's own, with
+  `stop_signal` first and a kill after `stop_grace_s`, and returning means the stop is confirmed.
 - **Execution semantics.** Exact argv, uid:gid, cwd and the complete env; a timeout is the command's result
   (`timed_out=True` after the stop is confirmed), and one that cannot be confirmed raises `ExecOutcomeUnknown`; a
   command once sent is never replayed; `attempt` records `sent` and `command_id` truthfully.

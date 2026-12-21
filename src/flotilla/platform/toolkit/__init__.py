@@ -7,6 +7,7 @@ environment asked for (`wrap_argv`), and builds its `FileRoot` from BusyBox comm
 """
 
 from flotilla.platform.toolkit.command import check_env_keys, env_aliases, redirections, wrap_argv
+from flotilla.platform.toolkit.processes import SPARE_NONE, STOP_MARGIN_S, clear_argv, signal_name
 from flotilla.platform.toolkit.sandbox_root import (
     BUSYBOX,
     BUSYBOX_DIR,
@@ -22,13 +23,17 @@ __all__ = [
     "BUSYBOX",
     "BUSYBOX_DIR",
     "EXECD_OUTPUT_DIR",
+    "SPARE_NONE",
+    "STOP_MARGIN_S",
     "TRANSFER_LIMIT_BYTES",
     "InstanceRoot",
     "SandboxRoot",
     "busybox_binary",
     "check_env_keys",
+    "clear_argv",
     "confirm_stopped",
     "env_aliases",
     "redirections",
+    "signal_name",
     "wrap_argv",
 ]
