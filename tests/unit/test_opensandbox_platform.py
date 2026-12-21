@@ -95,6 +95,7 @@ def _platform(
     settings: NetworkSettings = SETTINGS,
     filesystem: FilesystemSettings = UPSTREAM_FILESYSTEM,
     volume_ownership: tuple[Literal["ordinary", "privileged"], ...] = (),
+    image_env_dropped: tuple[str, ...] = (),
     pacing: Pacing = FAST_PACING,
 ) -> OpenSandboxPlatform:
     return build(
@@ -109,6 +110,7 @@ def _platform(
         create_fields=create_fields,
         group_extension=group_extension,
         volume_ownership=volume_ownership,
+        image_env_dropped=image_env_dropped,
         pacing=pacing,
         transport=httpx.MockTransport(handler),
         filesystem=filesystem,
@@ -286,6 +288,17 @@ async def test_a_mount_without_writers_declares_nothing_even_where_ownership_is_
     )
     entry, _ = await _create_handle(clock, caps, spec, volume_ownership=classes)
     assert entry == {"name": "v0", "host": {"path": "/mnt/shared"}, "mountPath": "/flotilla-root", "readOnly": False}
+
+
+@pytest.mark.asyncio
+async def test_create_blanks_the_dropped_image_env_and_keeps_the_token(clock: ManualClock, caps: Capabilities) -> None:
+    """The names the deployment drops go to the platform empty, so its own process in the sandbox carries no
+    value either; the execd token is never one of them."""
+    body = await _create_body(
+        clock, caps, _spec("db"), image_env_dropped=("http_proxy", "EXECD_ACCESS_TOKEN", "HTTPS_PROXY")
+    )
+    token = body["env"].pop("EXECD_ACCESS_TOKEN")
+    assert body["env"] == {"http_proxy": "", "HTTPS_PROXY": ""} and len(token) >= 32
 
 
 @pytest.mark.asyncio

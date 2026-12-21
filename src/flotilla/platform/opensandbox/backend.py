@@ -73,6 +73,7 @@ class OpenSandboxBackend:
             create_fields=settings.create_fields,
             group_extension=settings.group_extension,
             volume_ownership=settings.volume_ownership,
+            image_env_dropped=cfg.registry.image_env_dropped,
             privileged_extensions=settings.privileged_extensions,
             create_request_timeout_s=pacing.create.request_timeout_s,
             max_connections=settings.max_connections,
