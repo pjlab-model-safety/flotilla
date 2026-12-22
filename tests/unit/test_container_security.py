@@ -110,6 +110,16 @@ def test_opensandbox_does_not_narrow_its_privileged_runtime(caps: Capabilities, 
     assert not _admission(replace(osb, combination_errors=no_combination_limits), **extra, cap_drop=["ALL"])
 
 
+@pytest.mark.parametrize("cap_drop", [["ALL"], ["SETUID", "SETGID"]])
+def test_opensandbox_refuses_cap_drop_with_group_add(caps: Capabilities, cap_drop: list[str]) -> None:
+    # The platform's file interface answers 503 to every identity, 0/0 included, under the combination; each
+    # field alone leaves it working.
+    errors = _admission(_opensandbox(caps), cap_drop=cap_drop, group_add=[999])
+    assert any("cap_drop" in e and "group_add" in e for e in errors)
+    assert not _admission(_opensandbox(caps), cap_drop=cap_drop)
+    assert not _admission(_opensandbox(caps), group_add=[999])
+
+
 def test_opensandbox_privileged_runtime_accepts_only_the_tun_net_admin_pair(caps: Capabilities) -> None:
     osb = replace(_opensandbox(caps), privileged=True, devices=frozenset({"tun"}))
     assert any("NET_ADMIN" in e for e in _admission(osb, privileged=True, cap_add=["SYS_ADMIN"]))

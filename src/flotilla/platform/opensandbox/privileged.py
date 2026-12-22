@@ -1,8 +1,11 @@
-"""The privileged runtime: where OpenSandbox runs a service that is `privileged` or holds a device.
+"""The privileged runtime: where OpenSandbox runs a service that is `privileged` or holds a device, and the
+platform's other combination limits (`Capabilities.combination_errors`).
 
 Its root holds every capability in the runtime's own user namespace, not on the host. The platform does not
 narrow it, and read-only rootfs, tmpfs and `shm_size` have not been verified on it, so those requests are
-combination limits this backend declares (`Capabilities.combination_errors`), not task errors.
+combination limits this backend declares, not task errors. One limit holds on every runtime: `cap_drop` together
+with `group_add` makes the platform's identity-qualified file interface refuse every identity, 0/0 included, and
+opening a sandbox begins with `mkdir` as 0/0.
 """
 
 from __future__ import annotations
@@ -22,6 +25,12 @@ def privileged_runtime(sandbox: Sandbox) -> bool:
 
 
 def combination_errors(sandbox: Sandbox) -> Iterator[str]:
+    security = sandbox.security
+    if security.group_add and security.cap_drop:
+        yield (
+            "cap_drop cannot be combined with group_add: the platform's file interface then refuses every identity, "
+            "0/0 included, and opening the sandbox begins with mkdir as 0/0"
+        )
     if not privileged_runtime(sandbox):
         return
     if sandbox.readonly_rootfs:
