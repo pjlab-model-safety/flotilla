@@ -191,7 +191,11 @@ class Trial:
         await self.exec(" && ".join(commands), user="root")
 
     async def prepare(self) -> None:
-        """Create the log directories Harbor's environment would have mounted before either built-in runs."""
+        """Create the log directories Harbor's environment would have mounted before either built-in runs.
+
+        As root through the instance's BusyBox, or as the image user where the image's is not root: the service's
+        own user (Compose `user:` on a root image) cannot create a directory under `/`.
+        """
         directories = [
             str(EnvironmentPaths.AGENT_DIR),
             str(EnvironmentPaths.USER_AGENT_DIR),
@@ -199,7 +203,7 @@ class Trial:
             str(EnvironmentPaths.ARTIFACTS_DIR),
         ]
         for argv in ([BUSYBOX, "mkdir", "-p", *directories], [BUSYBOX, "chmod", "777", *directories]):
-            result = await self.service(None).exec(argv)
+            result = await self.service(None).exec(argv, uid=0, gid=0, as_image_user=True)
             if result.exit_code != 0 or result.timed_out:
                 raise RuntimeError("failed to initialize Harbor log directories")
 
