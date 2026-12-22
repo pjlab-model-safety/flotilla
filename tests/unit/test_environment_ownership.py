@@ -10,7 +10,9 @@ import pytest
 from flotilla import CleanupError, Flotilla
 from flotilla.config import PlatformConfig
 from flotilla.core import labels
-from flotilla.platform.base import ErrorCategory, ExecOutcomeUnknown, FlotillaError
+from flotilla.models.plan import Network
+from flotilla.models.platform import ANY_EXTERNAL
+from flotilla.platform.base import ErrorCategory, ExecOutcomeUnknown, ExternalPolicy, FlotillaError
 from flotilla.registry import ImageConfigs
 from flotilla.runtime.client import Fleet
 from flotilla.runtime.manager import Manager
@@ -182,6 +184,74 @@ async def test_restart_whose_stop_is_unconfirmed_gives_the_environment_up(
         with pytest.raises(FlotillaError, match="released"):
             await env.agent.exec(["true"])
         assert platform.calls["start"] == 1  # first start only: nothing was restarted
+        assert iid not in platform.iids()
+
+
+@pytest.mark.asyncio
+async def test_recreate_replaces_the_instance_and_leaves_the_sidecar_alone(
+    deployment: tuple[PlatformConfig, FakePlatform, SharedTree],
+) -> None:
+    cfg, platform, _ = deployment
+    plan = task()
+    serving = replace(plan.units["main"], command=("serve",))
+    plan = replace(plan, units={"main": serving, "sidecar": serving})
+    async with Fleet(config=cfg) as fleet:
+        env = await open_fixture(fleet, RunRequest(plan, "recreate"))
+        assert len(platform.connect_calls) == 1
+        old = (await env.info()).services[0].instance_id
+        spec = platform.spec_of(old)
+        await env.service("main").recreate()
+        [service, sidecar] = (await env.info()).services
+        new = service.instance_id
+        assert new != old and old not in platform.iids()
+        assert platform.spec_of(new) == spec  # the same instance as at the open, under the same egress
+        assert platform.main_pid(new) is not None
+        assert len(platform.connect_calls) == 2  # the group was wired again with the new member
+        assert set(platform.connect_calls[-1][0]) == {"main", "sidecar"}
+        assert sidecar.instance_id in platform.iids()
+        assert (await env.agent.exec(["true"])).exit_code == 0
+        assert (await env.service("sidecar").exec(["true"])).exit_code == 0
+        await env.check()
+        assert (await env.release()).clean
+        assert not platform.iids()
+
+
+@pytest.mark.asyncio
+async def test_recreated_instance_opens_under_the_phase_egress(
+    deployment: tuple[PlatformConfig, FakePlatform, SharedTree],
+) -> None:
+    cfg, platform, _ = deployment
+    plan = task()
+    plan = replace(
+        plan,
+        networks={"front": Network(internal=False, members=frozenset({"main"}))},
+        external_units=frozenset({"main"}),
+    )
+    async with Fleet(config=cfg) as fleet:
+        env = await open_fixture(fleet, RunRequest(plan, "recreate-egress"))
+        assert platform.egress_of((await env.info()).services[0].instance_id) == ANY_EXTERNAL
+        await env.set_egress(ExternalPolicy(mode="none"))
+        await env.agent.recreate()
+        [service] = (await env.info()).services
+        assert platform.egress_of(service.instance_id) == ExternalPolicy(mode="none")
+        assert (await env.release()).clean
+
+
+@pytest.mark.asyncio
+async def test_recreate_whose_create_fails_gives_the_environment_up(
+    deployment: tuple[PlatformConfig, FakePlatform, SharedTree],
+) -> None:
+    cfg, platform, _ = deployment
+    async with Fleet(config=cfg) as fleet:
+        env = await open_fixture(fleet, RunRequest(task(), "recreate-fails"))
+        iid = (await env.info()).services[0].instance_id
+        refused = FlotillaError("quota exhausted", category=ErrorCategory.CAPACITY, retryable=False)
+        platform.inject_fault("create", refused)
+        with pytest.raises(FlotillaError, match="quota exhausted"):
+            await env.agent.recreate()
+        with pytest.raises(FlotillaError, match="released"):
+            await env.agent.exec(["true"])
+        assert (await env.release()).clean
         assert iid not in platform.iids()
 
 

@@ -499,6 +499,7 @@ span 发到哪里；没装时它们什么也不做。每个 span 在阶段开始
 | `sandbox.open` | 从准入到组就绪或打开失败。子 span 是计划需要的各步：`prepare`、`create`、`connect`、`upload`、`start`；`create` 每重建一次带一个 `recreate` 事件（`flotilla.service`、`error.type`、`flotilla.wait_s`） | `flotilla.environment_id`、`flotilla.task`、`flotilla.recreated`（create 失败后重建过的单元） |
 | `flow.setup`、`flow.collect`、`flow.verify` | 一个脚本阶段，内置的取证与判分也算；它跑的命令是下面的 `sandbox.exec` span | `flotilla.timed_out`（阶段用完了预算） |
 | `actor.<name>` | 一个 Actor，从 harness 开始到结束 | `flotilla.service`、`flotilla.end_reason` |
+| `sandbox.recreate` | `verify.py` 里对一个服务调 `recreate`：子 span 是计划需要的各步，`create`、`connect`、`upload`、`start` | `flotilla.environment_id`、`flotilla.service` |
 | `sandbox.exec` | 一条前台命令，从等执行槽到拿到结果 | `flotilla.environment_id`、`flotilla.service`、`flotilla.timeout_s`、`flotilla.slot_wait_s`、`flotilla.exit_code`、`flotilla.timed_out` |
 | `sandbox.cancel` | 确认被取消或被停止的命令已经停下 | `flotilla.environment_id`、`flotilla.service`、`flotilla.outcome`（`confirmed`；确认不了而回收了环境时是 `released`） |
 | `sandbox.release` | 释放一组，直到清理确认完成或留下未完成；后台重试各是一个 span | `flotilla.environment_id`、`flotilla.task`、`flotilla.outcome`（`clean`、`incomplete`） |
@@ -528,7 +529,8 @@ span 不带 argv、输出、环境值或凭据。
 timeout=None, user=None, env=None)` 跑一条命令，默认用 `[verifier]` 的用户和 env、超时取本阶段的剩余时间；`read_file`、
 `write_file`、`upload_dir` 传文件；`save` 只在取证阶段有。在 `setup.py` 和 `verify.py` 里，`await restart()` 停掉这个
 服务的实例里除平台自己进程之外的一切，再启动主进程并像首次启动一样等它的健康检查：脚本或 Actor 起的进程都活不过它。
-停止确认不了时环境作废（`ExecOutcomeUnknown`）。
+停止确认不了时环境作废（`ExecOutcomeUnknown`）。在 `verify.py` 里，`await recreate()` 像打开时那样给这个服务换一个新沙盒，
+用本阶段的出网策略：服务、脚本或 Actor 留在旧沙盒里的一切都不复存在，文件系统也一样。换失败了环境就作废。
 
 ## SDK 面
 
