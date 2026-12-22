@@ -408,6 +408,7 @@ OpenSandbox 后端从 registry 读镜像配置（`credential_envs`、`config_cac
 | `Flotilla(config, on_event=None)` | 一次 launch：配置快照、运行时与镜像配置缓存。不要跨进程共享 |
 | `client.plan(task_dir, run_config) -> Plan` | 运行的规划步骤；不创建任何东西；抛 `Refused` |
 | `await client.run(task_dir, run_config) -> Verdict` | 一次运行：规划、打开、Setup、跑 Actor、取证、判分、写 `verdict.json`、释放 |
+| `client.open_stats() -> OpenStats` | 本次 launch 已准入但尚未就绪的请求数、最老等待秒数和累计就绪数；运行期间可并发读取 |
 | `await client.close() -> CleanupReport` | 停掉 launch 的进程，删除它的实例并确认每次删除；可以重复调用 |
 | `async with Flotilla(config) as client:` | 退出时关闭，报告不干净时抛 `CleanupError` |
 
@@ -553,6 +554,7 @@ timeout=None, user=None, env=None)` 跑一条命令，默认用 `[verifier]` 的
 | `ErrorCategory`、`FlotillaError`、`CommandBusy`、`ExecOutcomeUnknown` | 失败分类 |
 | `CleanupError`、`CleanupReport` | 清理结局 |
 | `RuntimeEvent` | 一条诊断事件 |
+| `OpenStats` | 打开环境的汇总进度：`inflight`、`oldest_s`、`ready_total` |
 
 `flotilla.testing`（随 `testing` extra 发布）持有给下游用的契约测试替身：假时钟、假 registry（`FakeConfigs`）、任务树
 规划 fixture、假平台（`FakePlatform`、`SharedTree`），以及 `TaskHarness`/`prepared_source`，后者在那个平台上驱动真实
