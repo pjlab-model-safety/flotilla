@@ -31,7 +31,7 @@ from flotilla.platform.opensandbox import build
 from flotilla.runtime.client import Fleet
 from flotilla.testing.environments import FixtureRequest as RunRequest
 from flotilla.testing.environments import open_fixture
-from tests.e2e.web_app_db import web_app_db
+from tests.e2e.web_app_db import NC, web_app_db
 
 
 async def _present(root: FileRoot, key: str) -> bool:
@@ -153,7 +153,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             info=asdict(info),
         )
         if args.multi_service:
-            result = await env.agent.shell("echo q | nc -w 5 app 8080", timeout=15)
+            result = await env.agent.shell(f"echo q | {NC} -w 5 app 8080", timeout=15)
             record(
                 "service_name_chain",
                 result.exit_code == 0 and b"app-pong via db-pong" in result.stdout,
