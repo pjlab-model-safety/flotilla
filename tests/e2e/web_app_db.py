@@ -9,9 +9,10 @@ reaper and confirms all instances are deleted. Requires a deployment config.
         --image '<registry>/flotilla:local@sha256:<digest>' \\
         --out artifacts/e2e/report.json
 
-All three units use `--image` (it needs `/bin/sh`, `nc` (OpenBSD flavor, supporting `-l -q -u -z`), `getent`, `timeout`,
-`grep`; an Ubuntu image with `netcat-openbsd` installed qualifies). The topology matches a typical three-tier
-Compose service:
+All three units use `--image` (it needs `/bin/sh`, `getent`, `timeout`, `grep` and `head`; a plain Ubuntu image
+qualifies). `nc` is the instance's BusyBox, which Flotilla writes into every unit, so the image need not ship one.
+The caller's policy closes egress, so the fixture opens on a deployment whose link cannot express open egress too.
+The topology matches a typical three-tier Compose service:
 
 | Unit | Networks | Behavior | Depends on |
 |---|---|---|---|
@@ -41,7 +42,7 @@ from flotilla.core.deletion import Deleter
 from flotilla.core.reaper import Reaper
 from flotilla.core.trial import Ready, Trial
 from flotilla.models.plan import Dependency, ExecContext, Healthcheck, Network, TrialPlan, TrialVolume, Unit
-from flotilla.platform.base import FlotillaError, Platform, ProcessSpec, Resources, SharedVolume
+from flotilla.platform.base import ExternalPolicy, FlotillaError, Platform, ProcessSpec, Resources, SharedVolume
 from flotilla.platform.clock import SystemClock
 from flotilla.platform.opensandbox import build
 
@@ -49,15 +50,16 @@ PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 CTX = ExecContext(env={"PATH": PATH}, uid=0, gid=0, cwd="/")
 RESOURCES = Resources(cpu="0.5", memory="512Mi")
 _PUBLIC = "1.1.1.1 443"
+NC = "/.flotilla/bin/busybox nc"
 
 DB = (
     "echo from-db > /data/from-db; "
-    "(while true; do timeout 5 nc -u -l 5433 >> /tmp/udp.log 2>/dev/null; done) & "
-    "while true; do echo db-pong | nc -l -q 1 5432 > /dev/null 2>&1; done"
+    f"(while true; do timeout 5 {NC} -u -l -p 5433 >> /tmp/udp.log 2>/dev/null; done) & "
+    f"while true; do echo db-pong | {NC} -l -p 5432 > /dev/null 2>&1; done"
 )
 APP = (
-    "while true; do r=$(echo q | nc -w 2 db 5432); "
-    'echo "app-pong via ${r:-nothing}" | nc -l -q 1 8080 > /dev/null 2>&1; done'
+    f"while true; do r=$(echo q | {NC} -w 2 db 5432); "
+    f'echo "app-pong via ${{r:-nothing}}" | {NC} -l -p 8080 > /dev/null 2>&1; done'
 )
 
 
@@ -77,9 +79,11 @@ def web_app_db(image: str) -> TrialPlan:
         units={
             "web": unit(None),
             "app": unit(
-                APP, mounts=(data,), healthcheck=_health("echo hc | nc -w 5 127.0.0.1 8080 | grep -q app-pong")
+                APP, mounts=(data,), healthcheck=_health(f"echo hc | {NC} -w 5 127.0.0.1 8080 | grep -q app-pong")
             ),
-            "db": unit(DB, mounts=(data,), healthcheck=_health("echo hc | nc -w 3 127.0.0.1 5432 | grep -q db-pong")),
+            "db": unit(
+                DB, mounts=(data,), healthcheck=_health(f"echo hc | {NC} -w 3 127.0.0.1 5432 | grep -q db-pong")
+            ),
         },
         networks={
             "frontend": Network(
@@ -96,6 +100,7 @@ def web_app_db(image: str) -> TrialPlan:
         depends_on={"app": {"db": Dependency("service_healthy")}, "web": {"app": Dependency("service_healthy")}},
         volumes=(TrialVolume(key="data"),),
         external_units=frozenset({"web", "app"}),
+        external=ExternalPolicy(mode="none"),
     )
 
 
@@ -132,11 +137,11 @@ class Checks:
         return result.exit_code, (result.stdout + result.stderr).decode(errors="replace").strip()
 
     async def reach(self, unit: str, target: str, port: int) -> tuple[bool, str]:
-        _, out = await self.sh(unit, f"echo q | nc -w 3 {target} {port} 2>&1; true")
+        _, out = await self.sh(unit, f"echo q | {NC} -w 3 {target} {port} 2>&1; true")
         return "pong" in out, out[:120] or "(no reply)"
 
     async def open_port(self, unit: str, target: str) -> tuple[bool, str]:
-        _, out = await self.sh(unit, f"nc -z -w 3 {target} && echo open || echo closed")
+        _, out = await self.sh(unit, f"{NC} -z -w 3 {target} && echo open || echo closed")
         return out.endswith("open"), f"{target}: {out}"
 
 
@@ -161,7 +166,7 @@ async def _web_cannot_reach_db(c: Checks) -> Result:
 
 async def _udp(c: Checks) -> Result:
     token = uuid.uuid4().hex[:12]
-    await c.sh("app", f"for i in 1 2 3; do echo {token} | nc -u -w 1 db 5433; done; true")
+    await c.sh("app", f"for i in 1 2 3; do echo {token} | {NC} -u -w 1 db 5433; done; true")
     await asyncio.sleep(1.0)
     _, out = await c.sh("db", "cat /tmp/udp.log 2>/dev/null; true")
     return Result("app->db UDP reachable", token in out, f"db received: {out[-80:] or '(none)'}")
@@ -193,7 +198,7 @@ async def _exec_channel(c: Checks) -> Result:
         "POST /command HTTP/1.1\\r\\nHost: x\\r\\nContent-Type: application/json\\r\\n"
         f"Content-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n{body}"
     )
-    _, out = await c.sh("app", f"printf '{request}' | nc -w 5 {c.addresses['db']} 44772 | head -c 300; true")
+    _, out = await c.sh("app", f"printf '{request}' | {NC} -w 5 {c.addresses['db']} 44772 | head -c 300; true")
     status = out.splitlines()[0] if out else "(no reply)"
     return Result(
         "app is rejected on db's exec channel without credentials (PRD N7)",

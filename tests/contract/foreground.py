@@ -19,7 +19,7 @@ from flotilla.config import PlatformConfig
 from flotilla.core import labels
 from flotilla.models.plan import ExecContext, TrialPlan, Unit
 from flotilla.models.plan import Network as PlanNetwork
-from flotilla.platform.base import ErrorCategory, FlotillaError, Resources
+from flotilla.platform.base import ErrorCategory, ExternalPolicy, FlotillaError, Resources
 from flotilla.platform.clock import SystemClock
 from flotilla.platform.fileroot import FileRoot
 from flotilla.platform.opensandbox import build
@@ -28,14 +28,11 @@ from flotilla.testing.environments import FixtureRequest as RunRequest
 from flotilla.testing.environments import open_fixture
 
 
-async def run(config: str, image: str, output: Path, *, services: int = 3, soak_seconds: int = 0) -> bool:
-    if services not in (1, 3):
-        raise ValueError("services must be 1 or 3")
-    if not 0 <= soak_seconds <= 300:
-        raise ValueError("soak_seconds must be between 0 and 300")
+def fixture(image: str, *, services: int = 3) -> TrialPlan:
+    """Three linked services, or one, on an internal network. No egress is asked for: a deployment whose link
+    cannot express open egress opens it too."""
     names = ("main", "worker-a", "worker-b") if services == 3 else ("main",)
-    cfg = PlatformConfig.from_toml(config)
-    task = TrialPlan(
+    return TrialPlan(
         task="foreground-contract",
         task_dir=Path("/task"),
         agent_service="main",
@@ -55,7 +52,17 @@ async def run(config: str, image: str, output: Path, *, services: int = 3, soak_
                 names={n: frozenset({n}) for n in names},
             )
         },
+        external=ExternalPolicy(mode="none"),
     )
+
+
+async def run(config: str, image: str, output: Path, *, services: int = 3, soak_seconds: int = 0) -> bool:
+    if services not in (1, 3):
+        raise ValueError("services must be 1 or 3")
+    if not 0 <= soak_seconds <= 300:
+        raise ValueError("soak_seconds must be between 0 and 300")
+    cfg = PlatformConfig.from_toml(config)
+    task = fixture(image, services=services)
     result: dict[str, Any] = {
         "service_count": services,
         "checks": [],
