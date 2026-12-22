@@ -75,6 +75,44 @@ async def test_shared_task_collects_and_verifies_in_main(
         await main.release()
 
 
+class RootOwnedLogs(Grader):
+    """`/logs` is root's, as in a root image: no other identity gets to create or open it."""
+
+    def _unit_exec(self, iid: str, proc: ProcessSpec) -> ExecResult:
+        argv = proc.argv
+        if (
+            argv[0] == "/.flotilla/bin/busybox"
+            and argv[1] in ("mkdir", "chmod")
+            and any(a.startswith("/logs") for a in argv)
+            and not (proc.as_image_user and (proc.uid, proc.gid) == (0, 0))
+        ):
+            return ExecResult(1, b"", b"mkdir: can't create directory '/logs': Permission denied")
+        return super()._unit_exec(iid, proc)
+
+
+@pytest.mark.asyncio
+async def test_log_directories_are_created_as_root_for_a_service_with_its_own_user(
+    tmp_path: Path,
+    deployment: tuple[PlatformConfig, FakePlatform, SharedTree],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, platform, _ = deployment
+    harness = RootOwnedLogs(platform, monkeypatch)
+    path = prepared_source(tmp_path, name="own-user", verifier=False, shared_verifier=True)
+    compose = path / "environment/docker-compose.yaml"
+    compose.write_text(compose.read_text().replace("  main:\n", '  main:\n    user: "1000:1000"\n'))
+    task = definition(path)
+    out = tmp_path / "out"
+    async with Fleet(config=cfg) as fleet:
+        main = await fleet.open(planned_task(path)["main"])
+        (agent_iid,) = units(platform)
+        harness.leave_answer(agent_iid)
+        await harbor_collect(task, main, out)
+        result = await harbor_verify(task, main, out, timeout=30)
+        assert result.rewards == {"reward": 1.0, "extra": 0.5}
+        await main.release()
+
+
 @pytest.mark.asyncio
 async def test_separate_task_stops_main_then_verifies_with_the_artifacts(
     tmp_path: Path,

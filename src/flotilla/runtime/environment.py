@@ -108,6 +108,7 @@ class Service:
         env: Mapping[str, str] | None = None,
         uid: int | None = None,
         gid: int | None = None,
+        as_image_user: bool = False,
     ) -> ExecResult:
         proc_args = _args(argv, timeout if timeout is not None else 1, env)
 
@@ -147,7 +148,7 @@ class Service:
                         executing.set_attribute("flotilla.slot_wait_s", waited)
                         manager.emit("execution_admitted", self._env.id, service=self.name, elapsed_s=waited)
                         manager.get(self._env.id, self.name)
-                        proc = self._spec(run, proc_args, budget, cwd, env, uid, gid)
+                        proc = self._spec(run, proc_args, budget, cwd, env, uid, gid, as_image_user=as_image_user)
                         try:
                             result = await manager.platform.exec(handle, proc, attempt=attempt)
                         except asyncio.CancelledError:
@@ -192,6 +193,7 @@ class Service:
         uid: int | None,
         gid: int | None,
         streams: tuple[str | None, str | None, str | None] = (None, None, None),
+        as_image_user: bool = False,
     ) -> ProcessSpec:
         ctx = run.plan.units[self.name].context
         return ProcessSpec(
@@ -202,6 +204,7 @@ class Service:
             {**ctx.env, **run.request.exec_env.get(self.name, {}), **dict(env or {})},
             timeout,
             *streams,
+            as_image_user=as_image_user,
         )
 
     async def start_process(
