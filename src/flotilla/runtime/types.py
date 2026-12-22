@@ -66,6 +66,15 @@ class EnvironmentInfo:
 
 
 @dataclass(frozen=True)
+class OpenStats:
+    """Admitted opens still pending, oldest wait (zero when idle), and cumulative ready count."""
+
+    inflight: int = 0
+    oldest_s: float = 0.0
+    ready_total: int = 0
+
+
+@dataclass(frozen=True)
 class CleanupReport:
     launch_id: str
     cleaned: int

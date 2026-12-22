@@ -24,7 +24,15 @@ from flotilla.platform.base import Resources
 from flotilla.runtime.environment import Environment
 from flotilla.runtime.events import EventDispatcher
 from flotilla.runtime.manager import Manager
-from flotilla.runtime.types import CleanupError, CleanupReport, OpenOptions, RunRequest, RuntimeEvent, require_timeout
+from flotilla.runtime.types import (
+    CleanupError,
+    CleanupReport,
+    OpenOptions,
+    OpenStats,
+    RunRequest,
+    RuntimeEvent,
+    require_timeout,
+)
 from flotilla.runtime.worker import Worker
 
 
@@ -92,6 +100,11 @@ class Fleet:
     def config(self) -> PlatformConfig:
         """An independent configuration snapshot; callers cannot mutate the active policy."""
         return self._deployment.model_copy(deep=True)
+
+    def open_stats(self) -> OpenStats:
+        """Open requests in flight, the oldest one's age and how many became ready, read at this moment."""
+        manager = self._manager
+        return manager.open_stats() if manager is not None else OpenStats()
 
     async def _initialize(self) -> None:
         self._initializing_task = asyncio.current_task()

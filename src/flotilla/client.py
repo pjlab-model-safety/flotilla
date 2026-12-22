@@ -21,7 +21,7 @@ from flotilla.flow.verdict import Verdict
 from flotilla.platform.base import Clock
 from flotilla.platform.clock import SystemClock
 from flotilla.runtime.client import Fleet
-from flotilla.runtime.types import CleanupError, CleanupReport, RuntimeEvent
+from flotilla.runtime.types import CleanupError, CleanupReport, OpenStats, RuntimeEvent
 
 
 class Flotilla:
@@ -65,6 +65,10 @@ class Flotilla:
             if self._configs is None:
                 self._configs = self._config.image_configs()
             return self._configs
+
+    def open_stats(self) -> OpenStats:
+        """Aggregate progress of this client's open requests at this moment; safe to call while runs are in flight."""
+        return self._fleet.open_stats()
 
     async def close(self) -> CleanupReport:
         """Stop the launch's processes, delete its instances and confirm the deletions. Safe to call again."""

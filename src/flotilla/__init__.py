@@ -20,7 +20,7 @@ from flotilla.models.platform import (
 )
 from flotilla.models.task import ActorSpec
 from flotilla.runtime.environment import Process
-from flotilla.runtime.types import CleanupError, CleanupReport, RuntimeEvent
+from flotilla.runtime.types import CleanupError, CleanupReport, OpenStats, RuntimeEvent
 
 __all__ = [
     "ActorReport",
@@ -38,6 +38,7 @@ __all__ = [
     "Group",
     "Harness",
     "HarnessCapabilities",
+    "OpenStats",
     "Plan",
     "PlatformConfig",
     "Process",

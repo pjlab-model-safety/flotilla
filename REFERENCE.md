@@ -452,6 +452,7 @@ everything it creates until `close`. Environments are opened only inside a run.
 | `Flotilla(config, on_event=None)` | One launch: a configuration snapshot, the runtime and the image-config cache. Do not share across processes |
 | `client.plan(task_dir, run_config) -> Plan` | The planning step of a run; creates nothing; raises `Refused` |
 | `await client.run(task_dir, run_config) -> Verdict` | One run: plan, open, Setup, Actors, collect, verify, write `verdict.json`, release |
+| `client.open_stats() -> OpenStats` | The launch's open requests at this moment: in flight, the oldest one's age and how many became ready; safe to call while runs are in flight |
 | `await client.close() -> CleanupReport` | Stops the launch's processes, deletes its instances and confirms each deletion; safe to call again |
 | `async with Flotilla(config) as client:` | Closes on exit, raising `CleanupError` when the report is not clean |
 
@@ -622,6 +623,7 @@ import paths may move; the import contracts pin the layer graph, not module layo
 | `ErrorCategory`, `FlotillaError`, `CommandBusy`, `ExecOutcomeUnknown` | Failure taxonomy |
 | `CleanupError`, `CleanupReport` | Cleanup outcome |
 | `RuntimeEvent` | One diagnostic event |
+| `OpenStats` | Aggregate open progress: `inflight`, `oldest_s`, `ready_total` |
 
 `flotilla.testing` (shipped behind the `testing` extra) holds contract-test doubles for downstreams: fake clocks, a
 fake registry (`FakeConfigs`), task-tree planning fixtures, a fake platform (`FakePlatform`, `SharedTree`) and

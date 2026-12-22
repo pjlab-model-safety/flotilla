@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -42,6 +43,7 @@ from flotilla.runtime.types import (
     CleanupError,
     CleanupReport,
     EnvironmentInfo,
+    OpenStats,
     RunRequest,
     RuntimeEvent,
     ServiceInfo,
@@ -119,6 +121,9 @@ class Manager:
         self.started = False
         self.close_report: CleanupReport | None = None
         self.closing_task: asyncio.Task[CleanupReport] | None = None
+        self._stats_lock = threading.Lock()  # read from caller threads while the loop updates
+        self._open_started: dict[object, float] = {}
+        self._ready_total = 0
 
     def emit(
         self,
@@ -159,6 +164,14 @@ class Manager:
             raise invalid(error)
         return plan
 
+    def open_stats(self) -> OpenStats:
+        """Aggregate open progress; safe to read from a caller's thread at any time."""
+        now = self.clock.monotonic()
+        with self._stats_lock:
+            inflight = len(self._open_started)
+            oldest = max(0.0, now - min(self._open_started.values())) if inflight else 0.0
+            return OpenStats(inflight, oldest, self._ready_total)
+
     async def open(self, eid: str, request: RunRequest, *, startup_s: float | None) -> EnvironmentInfo:
         """Open the group the request's plan describes, within `startup_s` if given.
 
@@ -179,11 +192,16 @@ class Manager:
             self.runs[eid] = run
             self.active += 1
             self.reaper.track(eid)
+        token = object()
+        with self._stats_lock:
+            self._open_started[token] = self.clock.monotonic()
         try:
             with _trace.span("sandbox.open", attributes) as opening:
                 self.emit("admitted", eid, elapsed_s=time.monotonic() - began)
-                return await self._open(eid, run, startup_s, opening)
+                info = await self._open(eid, run, startup_s, opening)
         except BaseException as exc:
+            with self._stats_lock:
+                self._open_started.pop(token, None)
             self.emit(
                 "open_failed",
                 eid,
@@ -193,6 +211,11 @@ class Manager:
             )
             await self.release(eid)
             raise
+        else:
+            with self._stats_lock:
+                self._open_started.pop(token, None)
+                self._ready_total += 1
+            return info
         finally:
             if eid in self.runs:
                 self.runs[eid].opening = None
@@ -659,6 +682,8 @@ class Manager:
                 task.cancel()
             if self.cancellations:
                 await asyncio.gather(*tuple(self.cancellations), return_exceptions=True)
+            with self._stats_lock:
+                self._open_started.clear()
             await self._close_platform()
         self.close_report = replace(self.report(), uncertain=uncertain)
         return self.close_report
