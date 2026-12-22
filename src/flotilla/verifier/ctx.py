@@ -163,6 +163,13 @@ class ServiceContext:
             raise RuntimeError("restart is not available in collect")
         await _observe(self._service.restart())
 
+    async def recreate(self) -> None:
+        """verify: replace this service's sandbox with a new one, as at the open; nothing a script or an Actor left
+        in it survives, its filesystem included. A failure gives the environment up."""
+        if self._ctx._phase != "verify":
+            raise RuntimeError("recreate is only available in verify")
+        await _observe(self._service.recreate())
+
     async def stop(self) -> None:
         if self._ctx._phase != "collect" or self._ctx.environment_mode != "separate":
             raise RuntimeError("stop is only available in separate collect")

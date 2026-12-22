@@ -409,8 +409,9 @@ The backend must guarantee:
    a background process that escaped the process group is not covered by those. `stop` covers the whole instance: the
    main process, what its scripts and an Actor started, whatever session it moved to. `shared` grading still tolerates
    what an Actor's leftover processes do to the scene; a task that needs a clean scene calls a service's `restart`
-   (`stop`, then `start` and its healthcheck, 6.1) from `setup.py` or `verify.py`, or uses `separate`, where the
-   Actor's services are deleted entirely before collection.
+   (`stop`, then `start` and its healthcheck, 6.1) from `setup.py` or `verify.py`, or its `recreate` from `verify.py`
+   (a new instance as at the open; the old one's filesystem goes with it), or uses `separate`, where the Actor's
+   services are deleted entirely before collection.
 6. **A missing record reports `lost`.** When the backend has lost a process record it says so, and core declares the
    environment lost.
 7. Platform limits on one command's length, on output size and the like are absorbed by the backend (chunking,

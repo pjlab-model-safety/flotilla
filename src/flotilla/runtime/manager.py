@@ -76,6 +76,7 @@ class Run:
     deadline: float
     opening: asyncio.Task[EnvironmentInfo] | None = None
     ready: Ready | None = None
+    trial: Trial | None = None
     monitor: Monitor | None = None
     released: bool = False
     recovering: dict[str, int] = field(default_factory=dict)  # pending cancellation confirmations per unit
@@ -84,6 +85,10 @@ class Run:
     service_operations: dict[asyncio.Task[object], str] = field(default_factory=dict)
     terminations: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     trace: Context | None = None  # the context `open` was called in: the release span's parent, whoever releases
+    external: ExternalPolicy = field(init=False)  # the phase policy every unit last had applied
+
+    def __post_init__(self) -> None:
+        self.external = self.plan.external
 
 
 class Manager:
@@ -204,6 +209,7 @@ class Manager:
             trial = Trial(
                 self.platform, self.clock, self.launch_id, self.reaper, plan, eid, settings, storage=self.storage
             )
+            run.trial = trial
             try:
                 run.ready = await trial.start()
             finally:
@@ -402,6 +408,38 @@ class Manager:
 
         await self.operation(eid, service, execute, interrupted)
 
+    async def recreate(self, eid: str, service: str) -> None:
+        """Replace the service's instance with a new one, as at the open (`core.trial.Trial.recreate`): nothing the
+        service, its scripts or an Actor left in it survives, its filesystem included. The monitor skips the service
+        meanwhile. A failure gives the environment up: the old instance is gone before the new one exists."""
+        run = self.get(eid, service)
+        if service not in run.plan.units:
+            raise KeyError(service)
+
+        async def execute(current: Run) -> None:
+            monitor, trial, ready = current.monitor, current.trial, current.ready
+            assert trial is not None and ready is not None
+            if monitor is not None:
+                monitor.restarting(service)
+            try:
+                attributes = {"flotilla.environment_id": eid, "flotilla.service": service}
+                with _trace.span("sandbox.recreate", attributes):
+                    new = await trial.recreate(service, external=current.external)
+                current.ready = replace(ready, handles={**ready.handles, service: new})
+                if monitor is not None:
+                    monitor.replace(service, new)
+            except Exception:
+                await self.release(eid)
+                raise
+            finally:
+                if monitor is not None:
+                    monitor.restarted(service)
+
+        def interrupted() -> FlotillaError:
+            return ExecOutcomeUnknown("environment was interrupted during the recreate")
+
+        await self.operation(eid, service, execute, interrupted)
+
     async def cancel_execution(self, eid: str, handle: InstanceHandle, attempt: ExecAttempt) -> None:
         run = self.runs.get(eid)
         if run is None or not attempt.sent or run.released:
@@ -466,6 +504,7 @@ class Manager:
             self.platform.set_egress(ready.handles[name], network.egress(run.plan, name, policy))
             for name in sorted(run.plan.units)
         )
+        run.external = policy
 
     async def check(self, eid: str) -> None:
         run = self.get(eid)

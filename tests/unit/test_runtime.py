@@ -255,6 +255,71 @@ async def test_short_platform_ttl_does_not_spin(
     await monitor.stop()
 
 
+@pytest.mark.asyncio
+async def test_replaced_unit_is_judged_and_renewed_by_its_new_instance(
+    platform: FakePlatform, clock: ManualClock
+) -> None:
+    monitor, handles, _ = await _ready(platform, clock, _plan())
+    old = handles["db"]
+    spec = platform.spec_of(old.iid)
+    monitor.restarting("db")
+    await platform.delete(old.iid)
+    assert await clock.run(monitor.check()) is None  # its owner is replacing it: gone on purpose
+    new = await platform.create(spec)
+    await platform.start(new)
+    monitor.replace("db", new)
+    monitor.restarted("db")
+    assert await clock.run(monitor.check()) is None
+    await clock.advance(SETTINGS.ttl_s - SETTINGS.renew_before_s + 1)
+    assert ("renew", new.iid) in platform.log  # the expiry the loop read was the old instance's
+    assert monitor.lost is None
+    await platform.delete(new.iid)
+    err = await clock.run(monitor.check())
+    assert err is not None and err.category is ErrorCategory.LOST
+    await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_renewal_answer_of_a_replaced_instance_does_not_lose_the_trial(
+    platform: FakePlatform, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monitor, handles, _ = await _ready(platform, clock, _plan())
+    await clock.advance(0)  # the loop has read the old instances' expiries
+    old = handles["db"]
+    new = await platform.create(platform.spec_of(old.iid))
+    await platform.start(new)
+    original = platform.renew
+
+    async def racing(iid: str, expires_at: object) -> None:
+        if iid == old.iid:
+            await platform.delete(old.iid)
+            monitor.replace("db", new)  # the owner swapped the instance while the request was in flight
+            raise FlotillaError("instance not found", category=ErrorCategory.NOT_FOUND, retryable=True)
+        await original(iid, expires_at)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(platform, "renew", racing)
+    await clock.advance(SETTINGS.ttl_s - SETTINGS.renew_before_s + 2)
+    assert monitor.lost is None
+    assert ("renew", new.iid) in platform.log  # the next pass renewed the new instance
+    assert await clock.run(monitor.check()) is None
+    await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_renewal_waits_while_the_owner_restarts_the_unit(platform: FakePlatform, clock: ManualClock) -> None:
+    monitor, _, _ = await _ready(platform, clock, _plan())
+    await clock.advance(0)
+    renews = platform.calls["renew"]
+    monitor.restarting("db")
+    await clock.advance(SETTINGS.ttl_s - SETTINGS.renew_before_s + 60)
+    assert platform.calls["renew"] == renews + 1  # main renewed, db left for its owner
+    monitor.restarted("db")
+    await clock.advance(2)
+    assert platform.calls["renew"] == renews + 2
+    assert monitor.lost is None
+    await monitor.stop()
+
+
 # ───────────────────────────── check() ─────────────────────────────
 
 

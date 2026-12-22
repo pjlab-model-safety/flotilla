@@ -198,6 +198,18 @@ async def test_restart_is_for_setup_and_verify(warehouse: Warehouse, phase: Phas
         warehouse.service.restart.assert_awaited_once()
 
 
+@pytest.mark.parametrize("phase", ["setup", "collect", "verify"])
+async def test_recreate_is_for_verify(warehouse: Warehouse, phase: Phase) -> None:
+    desk = warehouse.context(phase).service("packing-desk")
+    if phase == "verify":
+        await desk.recreate()
+        warehouse.service.recreate.assert_awaited_once()
+    else:
+        with pytest.raises(RuntimeError):
+            await desk.recreate()
+        warehouse.service.recreate.assert_not_awaited()
+
+
 @pytest.mark.parametrize("name", ["../outside", "aisle/outside", "manifest.json"])
 async def test_save_rejects_escape_and_reserved_manifest(warehouse: Warehouse, name: str) -> None:
     (warehouse.artifacts / "aisle").symlink_to(warehouse.shelf, target_is_directory=True)

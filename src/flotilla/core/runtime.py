@@ -78,15 +78,23 @@ class Monitor:
         self._retired.add(unit)
 
     def restarting(self, unit: str) -> None:
-        """The resource owner is restarting the service (`Manager.restart`): its main process exits on purpose and
-        a new one starts, so checks skip the unit until `restarted`, after their in-flight reads return."""
+        """The resource owner is restarting the service (`Manager.restart`) or replacing its instance
+        (`Manager.recreate`): checks and renewals skip the unit until `restarted`, after their in-flight reads
+        return, and an instance that disappears meanwhile does not mark the trial `lost`."""
         if unit not in self._handles:
             raise KeyError(unit)
         self._restarting.add(unit)
 
     def restarted(self, unit: str) -> None:
-        """The restart ended, successfully or not: checks judge the unit again."""
+        """The restart or recreate ended, successfully or not: checks judge the unit again."""
         self._restarting.discard(unit)
+
+    def replace(self, unit: str, handle: InstanceHandle) -> None:
+        """The resource owner replaced the service's instance (`Manager.recreate`): checks and renewals follow the
+        new one from here. Called between `restarting` and `restarted`."""
+        if unit not in self._handles:
+            raise KeyError(unit)
+        self._handles[unit] = handle
 
     @property
     def lost(self) -> FlotillaError | None:
@@ -122,13 +130,14 @@ class Monitor:
         try:
             state = await self._platform.get(self._handles[unit].iid)
         except FlotillaError as exc:
-            if unit in self._retired:  # deliberately terminated while this query was in flight: expected, not lost
+            # Deliberately terminated, or its instance being replaced, while this query was in flight: expected.
+            if unit in self._retired or unit in self._restarting:
                 return None
             if exc.category is ErrorCategory.NOT_FOUND:
                 return self.mark_lost(f"unit {unit} instance no longer exists", cause=exc)
             log.warning("failed to query unit %s, health unknown: %s", unit, exc)
             return None
-        if unit not in self._retired and state.status is not InstanceStatus.RUNNING:
+        if unit not in self._retired and unit not in self._restarting and state.status is not InstanceStatus.RUNNING:
             return self.mark_lost(f"unit {unit} status is {describe(state)}")
         return None
 
@@ -168,16 +177,17 @@ class Monitor:
 
     async def _check(self) -> FlotillaError | None:
         units = sorted(self._handles)
+        probed = {unit: self._handles[unit].iid for unit in units}
         readings = dict(zip(units, await run_all(self._probe_one(u) for u in units), strict=True))
         if self._lost is not None:
             return self._lost
         # The check-side drop point: a unit retired or restarting before or while its probe was in flight is
-        # skipped entirely (see retire() and restarting()). A failed query of a live unit is raised: health is
-        # unconfirmed.
+        # skipped entirely (see retire() and restarting()), as is one whose instance was replaced meanwhile (the
+        # reading is of the old instance). A failed query of a live unit is raised: health is unconfirmed.
         probes: dict[str, UnitProbe] = {}
         failure: FlotillaError | None = None
         for unit, reading in readings.items():
-            if unit in self._retired or unit in self._restarting:
+            if unit in self._retired or unit in self._restarting or self._handles[unit].iid != probed[unit]:
                 continue
             if isinstance(reading, FlotillaError):
                 if failure is None:
@@ -197,7 +207,7 @@ class Monitor:
     async def _probe_one(self, unit: str) -> UnitProbe | FlotillaError:
         """One unit's readings, each read once (the restart verdict reuses the main process's state). A failed
         query is returned as the error rather than raised so retirement can still drop the unit afterwards; an
-        instance the platform no longer has marks the trial lost."""
+        instance the platform no longer has marks the trial lost, unless its owner is replacing it."""
         handle = self._handles[unit]
         try:
             state = await self._platform.get(handle.iid)
@@ -205,7 +215,7 @@ class Monitor:
                 return UnitProbe(state=state)
             return UnitProbe(state=state, main=await self._platform.state(handle))
         except FlotillaError as exc:
-            if exc.category is ErrorCategory.NOT_FOUND and unit not in self._retired:
+            if exc.category is ErrorCategory.NOT_FOUND and unit not in self._retired and unit not in self._restarting:
                 return self.mark_lost(f"unit {unit} instance no longer exists", cause=exc)
             return exc
 
@@ -238,19 +248,27 @@ class Monitor:
 
     async def _renew_loop(self) -> None:
         """Renew units with less than `renew_before_s` TTL left to now + ttl. Retry failures with backoff; still failing
-        with less than `renew_margin_s` left means `lost`: the platform is about to reclaim the instance."""
+        with less than `renew_margin_s` left means `lost`: the platform is about to reclaim the instance. A unit
+        whose owner is restarting it is left for the next pass."""
         expires = await self._read_expiry()
         while self._lost is None:
             expires = {unit: expiry for unit, expiry in expires.items() if unit not in self._retired}
             if not expires:
                 return
-            soonest = min(expires.values())
-            await self._clock.sleep(max(0.0, _left(soonest, self._clock.now()) - self._renew_before))
-            for unit in sorted(u for u, at in expires.items() if _left(at, self._clock.now()) <= self._renew_before):
+            now = self._clock.now()
+            due = sorted(u for u, at in expires.items() if _left(at, now) <= self._renew_before)
+            if not due:
+                await self._clock.sleep(max(0.0, _left(min(expires.values()), now) - self._renew_before))
+                continue
+            renewed_any = False
+            for unit in due:
                 renewed = await self._renew(unit, expires[unit])
                 if renewed is None:
                     return
+                renewed_any |= renewed != expires[unit]
                 expires[unit] = renewed
+            if not renewed_any:
+                await self._clock.sleep(1.0)
 
     async def _read_expiry(self) -> dict[str, datetime]:
         """Current expiry per unit. If unreadable (or not provided), use "now": renew at once; early is harmless, late
@@ -268,14 +286,16 @@ class Monitor:
     async def _renew(self, unit: str, current: datetime) -> datetime | None:
         backoff = Backoff(5.0, cap=60.0)
         while True:
-            if unit in self._retired:
+            if unit in self._retired or unit in self._restarting:
                 return current
+            iid = self._handles[unit].iid
             new = self._clock.now() + timedelta(seconds=self._ttl)
             try:
-                await self._platform.renew(self._handles[unit].iid, new)
+                await self._platform.renew(iid, new)
                 return new
             except FlotillaError as exc:
-                if unit in self._retired:
+                if unit in self._retired or unit in self._restarting or self._handles[unit].iid != iid:
+                    # Terminated or replaced while the request was in flight: the answer is the old instance's.
                     return current
                 left = _left(current, self._clock.now())
                 if exc.category is ErrorCategory.NOT_FOUND or left <= self._renew_margin:

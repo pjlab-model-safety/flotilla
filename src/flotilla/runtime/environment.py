@@ -99,6 +99,11 @@ class Service:
         outcome gives the environment up."""
         await self._env._client._call(lambda manager: manager.restart(self._env.id, self.name), settle_cancel=True)
 
+    async def recreate(self) -> None:
+        """Replace this service's sandbox with a new one, as at the open: nothing the service, its scripts or an
+        Actor left in it survives, its filesystem included. A failure gives the environment up."""
+        await self._env._client._call(lambda manager: manager.recreate(self._env.id, self.name), settle_cancel=True)
+
     async def exec(
         self,
         argv: Sequence[str],

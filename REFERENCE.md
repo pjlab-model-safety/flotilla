@@ -560,6 +560,7 @@ run beneath it; `sandbox.release` is always under the span current when the grou
 | `sandbox.open` | From admission until the group is ready or the open fails. Its children are the stages the plan needs, `prepare`, `create`, `connect`, `upload`, `start`; `create` has a `recreate` event per recreation (`flotilla.service`, `error.type`, `flotilla.wait_s`) | `flotilla.environment_id`, `flotilla.task`, `flotilla.recreated` (the units recreated after a failed create) |
 | `flow.setup`, `flow.collect`, `flow.verify` | One script phase, the built-in collect and verify included; the commands it runs are `sandbox.exec` spans beneath it | `flotilla.timed_out` (the phase ran out of its budget) |
 | `actor.<name>` | One Actor, from its harness's start to its end | `flotilla.service`, `flotilla.end_reason` |
+| `sandbox.recreate` | A service's `recreate` from `verify.py`: its children are the stages the plan needs, `create`, `connect`, `upload`, `start` | `flotilla.environment_id`, `flotilla.service` |
 | `sandbox.exec` | One foreground command, from the wait for an execution slot to its result | `flotilla.environment_id`, `flotilla.service`, `flotilla.timeout_s`, `flotilla.slot_wait_s`, `flotilla.exit_code`, `flotilla.timed_out` |
 | `sandbox.cancel` | Confirming that a cancelled or stopped command has stopped | `flotilla.environment_id`, `flotilla.service`, `flotilla.outcome` (`confirmed`, or `released` when the environment was reclaimed instead) |
 | `sandbox.release` | Releasing a group until its cleanup is confirmed or left incomplete; a background retry is a span of its own | `flotilla.environment_id`, `flotilla.task`, `flotilla.outcome` (`clean`, `incomplete`) |
@@ -594,7 +595,10 @@ The scripts reach the trial's services through `ctx.service(name)` (`ctx.actor(n
 the phase's remaining time as its timeout; `read_file`, `write_file` and `upload_dir` move files; `save` is collect's.
 In `setup.py` and `verify.py`, `await restart()` stops everything in the service's instance but the platform's own
 processes and starts the main process again, waiting for its healthcheck as at first start: nothing a script or an
-Actor started survives it. A stop that cannot be confirmed voids the environment (`ExecOutcomeUnknown`).
+Actor started survives it. A stop that cannot be confirmed voids the environment (`ExecOutcomeUnknown`). In
+`verify.py`, `await recreate()` replaces the service's sandbox with a new one as at the open, under the phase's
+egress: nothing the service, its scripts or an Actor left in it survives, the filesystem included. A recreate that
+fails gives the environment up.
 
 ## SDK surface
 

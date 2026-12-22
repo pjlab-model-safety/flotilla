@@ -17,6 +17,7 @@ from flotilla.models.plan import TrialPlan, TrialVolume
 from flotilla.platform.base import (
     Clock,
     ErrorCategory,
+    ExternalPolicy,
     FlotillaError,
     InstanceHandle,
     InstanceSpec,
@@ -90,7 +91,7 @@ class Trial:
         self._topology = network.topology(plan, platform.caps)
         self._grouped = self._topology.members() if self._topology.linked() else frozenset()
         self._group = str(uuid.uuid4()) if self._grouped else None
-        self._specs = {unit: self._spec(unit) for unit in sorted(plan.units)}
+        self._specs = {unit: self._spec(unit, plan.external) for unit in sorted(plan.units)}
 
     @property
     def handles(self) -> Mapping[str, InstanceHandle]:
@@ -120,6 +121,34 @@ class Trial:
             timings=dict(self._timings),
             recreated=frozenset(self._recreated),
         )
+
+    async def recreate(self, unit: str, *, external: ExternalPolicy) -> InstanceHandle:
+        """Replace a ready unit's instance with a new one, as at the open: create, connect, upload, start and its
+        healthcheck, under `external`, the phase's egress. Nothing the service, its scripts or an Actor left in
+        the old instance survives, its filesystem included.
+
+        The old instance is deleted before the new one exists: the caller keeps the monitor off the unit meanwhile,
+        and gives the environment up when this raises.
+        """
+        spec = self._plan.units[unit]
+        old = self._handles[unit]
+        self._reaper.discard(self._trial_id, old.iid)
+        del self._handles[unit]
+        await self._stage("create", lambda: self._create_unit(unit, self._spec(unit, external)))
+        await self._stage("connect", lambda: self._platform.connect(dict(self._handles), self._topology))
+        if spec.uploads:
+            await self._stage("upload", lambda: self._upload_unit(unit))
+        new = self._handles[unit]
+
+        async def start() -> None:
+            if spec.command is not None:
+                await process.launch(self._platform, new, unit)
+            if spec.healthcheck is not None:
+                started_at = self._clock.monotonic()
+                await process.wait_healthy(self._platform, self._clock, new, unit, spec, started_at=started_at)
+
+        await self._stage("start", start)
+        return new
 
     @property
     def timings(self) -> dict[str, float]:
@@ -206,13 +235,13 @@ class Trial:
                 ) from exc
 
     async def _create_all(self) -> None:
-        await run_all(self._create_unit(u) for u in sorted(self._plan.units))
+        await run_all(self._create_unit(u, self._specs[u]) for u in sorted(self._plan.units))
 
-    async def _create_unit(self, unit: str) -> None:
+    async def _create_unit(self, unit: str, spec: InstanceSpec) -> None:
         delays = iter(RECREATE_DELAYS_S)
         while True:
             try:
-                await self._create_once(unit)
+                await self._create_once(unit, spec)
                 return
             except FlotillaError as exc:
                 wait_s = next(delays, None)
@@ -235,13 +264,13 @@ class Trial:
                 self._recreated.add(unit)
                 await self._clock.sleep(wait_s)
 
-    async def _create_once(self, unit: str) -> None:
+    async def _create_once(self, unit: str, spec: InstanceSpec) -> None:
         """Create the unit and wait until it runs; its main process starts later (`process.start_all`)."""
-        handle = await self._reaper.create(self._trial_id, unit, self._specs[unit])
+        handle = await self._reaper.create(self._trial_id, unit, spec)
         self._handles[unit] = handle
         await wait_running(self._platform, self._clock, handle.iid, stage="create")
 
-    def _spec(self, unit: str) -> InstanceSpec:
+    def _spec(self, unit: str, external: ExternalPolicy) -> InstanceSpec:
         u = self._plan.units[unit]
         return InstanceSpec(
             image=u.image,
@@ -253,7 +282,7 @@ class Trial:
             resources=u.resources,
             requirements=u.requirements,
             mounts=volumes.unit_volumes(self._plan, unit, launch_id=self._launch_id, trial_id=self._trial_id),
-            external=network.egress(self._plan, unit, self._plan.external),
+            external=network.egress(self._plan, unit, external),
             privileged=u.privileged,
             devices=u.devices,
             security=u.security,
