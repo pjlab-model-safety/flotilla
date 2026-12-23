@@ -24,7 +24,7 @@ from flotilla.platform.base import (
     refused_before_effect,
 )
 from flotilla.platform.opensandbox.http import Http
-from flotilla.platform.pacing import Gated
+from flotilla.platform.pacing import RateLimiter
 from flotilla.platform.toolkit import check_env_keys, confirm_stopped, env_aliases, redirections, wrap_argv
 
 BUSYBOX = "/.flotilla/bin/busybox"  # static busybox of a root image; applets sh, env, ip, chown, chmod, base64
@@ -257,18 +257,19 @@ class Execd:
         *,
         identity: tuple[int, int] | None = (0, 0),
         busybox: str = BUSYBOX,
-        gate: Gated | None = None,
+        rate: RateLimiter | None = None,
     ) -> None:
         self._http = http
         self.settings = settings
         self._identity = identity
         self.busybox = busybox
-        self._gate = gate
+        self._rate = rate
 
     async def exec(self, proc: ProcessSpec, *, attempt: ExecAttempt | None = None) -> ExecResult:
         """Foreground exec: stream SSE, normalize exit code and timeout. Not retried (commands are not idempotent)."""
         if proc.timeout_s is None:
             raise ValueError("exec requires ProcessSpec.timeout_s (only a timeout can end a foreground command)")
+        workload = attempt is not None
         attempt = attempt if attempt is not None else ExecAttempt()
         # The remote deadline is a crash fallback. The local deadline determines
         # timeout attribution, so ordinary signal exits are never called timeouts.
@@ -281,10 +282,12 @@ class Execd:
                 deadline_s=proc.timeout_s + 2 * self.HTTP_SLACK_S,
                 attempt=attempt,
                 on_send=sent.set,
+                paced=workload,
             )
         )
-        # One budget: it bounds the wait for a connection, then starts again when the command is sent.
-        timer = asyncio.create_task(self._budget(sent, proc.timeout_s))
+        # A caller's command (workload) waits for a connection within its timeout; a maintenance command waits
+        # until sent, bounded by the caller of the open/stop. Once sent, both get their whole timeout.
+        timer = asyncio.create_task(self._budget(sent, proc.timeout_s, proc.timeout_s if workload else None))
         try:
             await asyncio.wait({work, timer}, return_when=asyncio.FIRST_COMPLETED)
             if work.done():
@@ -313,12 +316,17 @@ class Execd:
             timer.cancel()
             await asyncio.gather(work, timer, return_exceptions=True)
 
-    async def _budget(self, sent: asyncio.Event, seconds: float) -> None:
-        """Return once `seconds` have passed, or `seconds` after `sent` is set if that comes first.
+    async def _budget(self, sent: asyncio.Event, seconds: float, queue_s: float | None) -> None:
+        """Return `seconds` after `sent`; with `queue_s`, earlier if that passes while still unsent.
 
-        When the caller sees `sent` unset, the budget passed while the command was still unsent.
+        Queue time is not command time: the execution deadline starts when the command is sent. When the caller
+        sees `sent` unset, the budget passed while the command was still unsent.
         """
-        sleeper = asyncio.create_task(self._http.clock.sleep(seconds))
+        if queue_s is None:
+            await sent.wait()
+            await self._http.clock.sleep(seconds)
+            return
+        sleeper = asyncio.create_task(self._http.clock.sleep(queue_s))
         waiter = asyncio.create_task(sent.wait())
         try:
             await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
@@ -332,10 +340,11 @@ class Execd:
             await asyncio.gather(sleeper, waiter, return_exceptions=True)
 
     async def start_process(self, proc: ProcessSpec, *, attempt: ExecAttempt | None = None) -> str:
+        workload = attempt is not None
         attempt = attempt if attempt is not None else ExecAttempt()
         body = command_body(proc, background=True, identity=self._identity, busybox=self.busybox)
         try:
-            text = await self._stream_command(body, deadline_s=self.HTTP_SLACK_S, attempt=attempt)
+            text = await self._stream_command(body, deadline_s=self.HTTP_SLACK_S, attempt=attempt, paced=workload)
             for event in parse_events(text):
                 if event.get("type") == "init" and event.get("text"):
                     attempt.command_id = str(event["text"])
@@ -482,22 +491,19 @@ class Execd:
         deadline_s: float,
         attempt: ExecAttempt | None = None,
         on_send: Callable[[], None] | None = None,
+        paced: bool = False,
     ) -> str:
         """`POST /command`, reading the whole NDJSON stream as text. Not idempotent; not retried even on errors."""
-        if self._gate is not None:
-            await self._gate.acquire()
-        try:
-            return await self._http.stream_post(
-                "/command",
-                json=body,
-                deadline_s=deadline_s,
-                attempt=attempt,
-                max_bytes=self.settings.output_limit_bytes,
-                on_send=on_send,
-            )
-        finally:
-            if self._gate is not None:
-                self._gate.release()
+        if paced and self._rate is not None:
+            await self._rate.acquire()
+        return await self._http.stream_post(
+            "/command",
+            json=body,
+            deadline_s=deadline_s,
+            attempt=attempt,
+            max_bytes=self.settings.output_limit_bytes,
+            on_send=on_send,
+        )
 
 
 def command_body(

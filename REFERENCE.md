@@ -204,7 +204,8 @@ A service can have dependents requiring health and others requiring successful c
 tracked independently; a service required only for successful completion does not need to pass its healthcheck.
 A probe that exits with 126 or 127 without timing out fails immediately, even during `start_period`. This failure
 and exhausted retries report the last 4096 bytes of probe output (stdout then stderr), the number of rounds skipped
-because the exec channel was unavailable, if any, and the main process log tail.
+because the exec channel was unavailable, if any, and the main process log tail. Consecutive skipped rounds back off
+from the check interval (doubling each round, up to 16 intervals) until a round gets a result.
 
 ### Volumes and bind mounts
 
@@ -317,29 +318,29 @@ Exactly one backend table may be present.
 | `privileged_extensions` | `{}` | Extra `extensions` sent only for privileged services (including those with `/dev/fuse`, `/dev/kvm`, `/dev/net/tun`). The device keys `fuse`, `kvm`, `tun` are written per instance and cannot be set here |
 | `create_fields` | `{}` | Extra top-level create-request fields. Fields Flotilla manages (`image`, `entrypoint`, `metadata`, `timeout`, `resourceLimits`, `resourceRequests`, `volumes`, `networkPolicy`, `extensions`, `env`, `readOnlyRootFilesystem`, `tmpfsMounts`) are rejected |
 | `group_extension` | unset | Extension key that places all sandboxes of one environment in one scheduling group; set only if the deployment implements it |
-| `max_connections` | `100` | HTTP connections per pool. Three pools: control plane, internal commands, user commands. Requests beyond this wait in Flotilla; a command's timeout starts when it is sent |
+| `max_connections` | `1024` | In-flight requests per pool. Three pools: control plane, maintenance commands (start, healthcheck, stop, status, files), user commands. Requests beyond this wait in Flotilla before their deadlines start |
 | `volume_ownership` | `[]` | Instance classes whose create declares `uid`/`gid`/`mode "0755"` on writable volume entries: `"ordinary"` and/or `"privileged"`. A class left out sends no fields and the trial assigns ownership itself |
 
 `[opensandbox.create]`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `rate` | `5.0` | Create requests per second, process-wide |
-| `concurrency` | `64` | Concurrent create requests |
+| `rate` | `100.0` | Create requests per second, process-wide |
+| `concurrency` | `512` | Concurrent create requests |
 | `request_timeout_s` | `60` | One create request, counted from when it is sent; waiting for `rate` is not counted. A lost response is reconciled by labels and the instance adopted |
 
 `[opensandbox.reap]`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `concurrency` | `16` | Concurrent deletions |
+| `concurrency` | `128` | Concurrent deletions |
 
 `[opensandbox.exec]`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `rate` | `500.0` | Command requests per second |
-| `concurrency` | `64` | Concurrent commands. A command waits for a slot within its own timeout and fails unsent (`CAPACITY`, retryable) when it passes |
+| `rate` | `2000.0` | Workload command requests per second |
+| `concurrency` | `1024` | Concurrent user commands (the runtime's execution slots). A user command waits for a slot within its own timeout and fails unsent (`CAPACITY`, retryable) when it passes; maintenance commands have their own pool and no extra gate |
 
 `[opensandbox.network]`:
 
@@ -508,8 +509,10 @@ One rejection is retried: a 429 that refused before any effect (nothing ran), wi
 Persistent rate refusals surface as `rate_limited`; a 429 carrying `QUOTA_EXCEEDED` is a quota refusal, not retried,
 surfaced as `capacity`. Both are known no-effect outcomes.
 
-`timeout` is one budget for each of two phases: the wait for a slot/connection, then the command's own deadline once
-sent. If it passes before sending, the call raises a retryable `CAPACITY` `FlotillaError` and nothing ran.
+`timeout` is one budget for each of two phases: the wait for an execution slot or connection, then the command's own
+deadline once sent. Maintenance requests (healthchecks, main-process start, stop, status, files) are not bounded by a
+command timeout while waiting for their pool; the open or stop budget bounds them, and their execution deadline starts
+when sent. If it passes before sending, the call raises a retryable `CAPACITY` `FlotillaError` and nothing ran.
 `timed_out=True` means the deadline expired after sending and remote stopping was confirmed. Missing IDs, missing
 status records or unconfirmed termination produce `ExecOutcomeUnknown`; the environment is invalidated and released.
 Never retry an unknown execution automatically.

@@ -56,7 +56,7 @@ from flotilla.platform.base import (
 from flotilla.platform.docker.api import DockerApi, Entry, container_path, link_target, pack, single_member
 from flotilla.platform.docker.commands import Commands, within
 from flotilla.platform.docker.network import Networks
-from flotilla.platform.pacing import Gated
+from flotilla.platform.pacing import Gated, RateLimiter
 from flotilla.platform.toolkit import (
     BUSYBOX,
     SPARE_NONE,
@@ -126,7 +126,7 @@ class DockerPlatform:
         self._commands = Commands(
             api,
             clock,
-            Gated(clock, pacing.exec.rate, pacing.exec.concurrency),
+            RateLimiter(clock, pacing.exec.rate),
             output_limit=output_limit,
             confirm_timeout_s=confirm_timeout_s,
         )

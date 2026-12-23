@@ -32,8 +32,8 @@ class CreatePacing(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    rate: float = Field(gt=0, default=5.0)  # per second, process-wide
-    concurrency: int = Field(gt=0, default=64)
+    rate: float = Field(gt=0, default=100.0)  # per second, process-wide
+    concurrency: int = Field(gt=0, default=512)
     # One create request; an unknown outcome is recovered by looking the instance up by labels.
     request_timeout_s: float = Field(gt=0, default=60.0)
 
@@ -43,16 +43,20 @@ class ReapPacing(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    concurrency: int = Field(gt=0, default=16)
+    concurrency: int = Field(gt=0, default=128)
 
 
 class ExecPacing(BaseModel):
-    """How often and how many at once a backend sends a command request."""
+    """How often and how many at once a backend sends a workload command request.
+
+    `concurrency` is the runtime's execution-slot limit; `rate` paces commands sent for callers.
+    Maintenance requests (healthcheck, start, stop, status, files) have their own pool.
+    """
 
     model_config = ConfigDict(frozen=True)
 
-    rate: float = Field(gt=0, default=500.0)  # per second
-    concurrency: int = Field(gt=0, default=64)
+    rate: float = Field(gt=0, default=2000.0)  # per second
+    concurrency: int = Field(gt=0, default=1024)
 
 
 @dataclass(frozen=True)

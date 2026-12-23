@@ -35,7 +35,7 @@ from flotilla.platform.opensandbox.lifecycle import Lifecycle, SandboxApi
 from flotilla.platform.opensandbox.main import MainProcesses
 from flotilla.platform.opensandbox.network import Network, NetworkSettings
 from flotilla.platform.opensandbox.storage import StorageSettings
-from flotilla.platform.pacing import Gated
+from flotilla.platform.pacing import Gated, RateLimiter
 
 
 class OpenSandboxPlatform(Lifecycle, MainProcesses, Execution, Files, Network):
@@ -89,7 +89,7 @@ class OpenSandboxPlatform(Lifecycle, MainProcesses, Execution, Files, Network):
         self._workload_http = workload_http or execd_http
         self._create_gate = Gated(clock, pacing.create.rate, pacing.create.concurrency)
         self._delete_gate = Gated(clock, None, pacing.reap.concurrency)
-        self._command_gate = Gated(clock, pacing.exec.rate, pacing.exec.concurrency)
+        self._command_rate = RateLimiter(clock, pacing.exec.rate)
         self._settings = settings
         self._storage = storage
         self._inputs = dict(inputs or {})
@@ -145,10 +145,11 @@ def build(
     their own pool; execd goes via the `/sandboxes/{id}/proxy/{port}` prefix. Call `aclose()` when done.
 
     `transport=None` uses httpx's default transport (real deployments); tests inject `httpx.MockTransport`.
-    `max_connections` is the per-pool limit: long user commands cannot take control or maintenance connections.
-    User commands never reuse a connection: the platform proxy can pin a reused connection to a backend that stopped
-    answering (the request then never gets a status line), while connecting costs milliseconds next to a command's
-    runtime. A fresh connection per command cannot inherit such a black hole.
+    `max_connections` is the per-pool in-flight limit: long user commands cannot take control or maintenance
+    connections. It is enforced by the pool's own admission before a request's deadline starts; the HTTP client
+    sets no separate connection cap. User commands never reuse a connection: the platform proxy can pin a reused
+    connection to a backend that stopped answering (the request then never gets a status line), while connecting
+    costs milliseconds next to a command's runtime. A fresh connection per command cannot inherit such a black hole.
     """
 
     def client(*, keepalive: bool = True) -> httpx.AsyncClient:
@@ -158,9 +159,9 @@ def build(
             headers={CREDENTIAL_HEADER: credential},
             timeout=timeout,
             limits=(
-                httpx.Limits(max_connections=max_connections)
+                httpx.Limits(max_connections=None, max_keepalive_connections=20)
                 if keepalive
-                else httpx.Limits(max_connections=max_connections, max_keepalive_connections=0)
+                else httpx.Limits(max_connections=None, max_keepalive_connections=0)
             ),
             trust_env=False,
         )

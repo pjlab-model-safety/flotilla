@@ -632,7 +632,7 @@ async def test_the_backends_create_request_timeout_reaches_http(
             )
         )
         assert requests[0].extensions["timeout"]["read"] == 45.0
-        assert built["max_connections"] == 100  # the default pool size
+        assert built["max_connections"] == 1024  # the default pool size
     finally:
         await platform.aclose()
 

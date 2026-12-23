@@ -30,7 +30,7 @@ from flotilla.platform.base import (
     TaskDevice,
 )
 from flotilla.platform.opensandbox.execd import Execd
-from flotilla.platform.pacing import Gated
+from flotilla.platform.pacing import Gated, RateLimiter
 from flotilla.platform.toolkit import BUSYBOX, busybox_binary
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ API_VERSION = "v1"
 #: Default per-request timeout (command streams have a total deadline, see `http.stream_post`). The 30s read
 #: timeout is well above execd's ping interval (3s).
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
-DEFAULT_MAX_CONNECTIONS = 100  # per pool; each in-flight foreground exec holds one connection
+DEFAULT_MAX_CONNECTIONS = 1024  # per pool; each in-flight foreground command holds one connection
 #: Device extension keys, written per instance (`"true"`) for services that declare the device node.
 DEVICE_EXTENSIONS: Mapping[TaskDevice, str] = {"fuse": "fuse", "kvm": "kvm", "tun": "tun"}
 #: Create request fields managed by flotilla, forbidden in `create_fields`. Includes `env`: it holds only the execd
@@ -122,7 +122,7 @@ class _State(ABC):
     _workload_http: Callable[[str], Http]
     _create_gate: Gated
     _delete_gate: Gated
-    _command_gate: Gated
+    _command_rate: RateLimiter
     _settings: NetworkSettings
     _storage: StorageSettings
     _inputs: dict[str, StorageSettings]
@@ -219,7 +219,7 @@ class _State(ABC):
 
     def _execd_on(self, factory: Callable[[str], Http], iid: str, unit: _Unit) -> Execd:
         http = factory(iid).with_headers({EXECD_TOKEN_HEADER: unit.token})
-        return Execd(http, self._execd, identity=unit.identity, busybox=unit.busybox, gate=self._command_gate)
+        return Execd(http, self._execd, identity=unit.identity, busybox=unit.busybox, rate=self._command_rate)
 
     async def _await_execd(self, execd: Execd, *, timeout_s: float = 30.0, interval_s: float = 1.0) -> None:
         """Wait, bounded, for execd to answer `/ready`; past `timeout_s` let the request through all the same.
