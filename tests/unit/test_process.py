@@ -312,6 +312,21 @@ async def test_transient_exec_error_is_skipped_not_counted(platform: FakePlatfor
 
 
 @pytest.mark.asyncio
+async def test_skipped_healthcheck_rounds_back_off_until_a_result(platform: FakePlatform, clock: ManualClock) -> None:
+    plan = _plan({"db": _unit(healthcheck=_hc())})
+    script = Script(platform)
+    for _ in range(2):
+        platform.inject_fault("exec", FlotillaError("503", category=ErrorCategory.TRANSIENT, retryable=True))
+    script.health["db"] = [OK]
+    handles = await _handles(platform, script, plan)
+    await process.launch(platform, handles["db"], "db")
+    started = clock.monotonic()
+    await clock.run(process.wait_healthy(platform, clock, handles["db"], "db", plan.units["db"], started_at=started))
+    assert script.checks("db") == 1
+    assert clock.monotonic() - started == pytest.approx(10 + 20 + 40)  # 10s, then doubled twice
+
+
+@pytest.mark.asyncio
 async def test_process_exit_during_healthcheck_fails_fast(platform: FakePlatform, clock: ManualClock) -> None:
     plan = _plan({"db": _unit(healthcheck=_hc(retries=100))})
     script = Script(platform)

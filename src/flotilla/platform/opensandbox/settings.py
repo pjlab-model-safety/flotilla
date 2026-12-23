@@ -65,9 +65,9 @@ class OpenSandbox(BackendSettings):
     group_extension: str | None = (
         None  # `extensions` key for the placement group; unset if the deployment lacks group scheduling
     )
-    # Connections per HTTP pool (control plane, internal commands, user commands). Requests beyond it wait in
-    # flotilla before their deadlines start.
-    max_connections: PositiveInt = 100
+    # In-flight requests per pool (control plane, maintenance commands, user commands). Requests beyond it wait
+    # in flotilla before their deadlines start; the backend's HTTP client itself sets no smaller limit.
+    max_connections: PositiveInt = 1024
     # The pace this backend gives its own API calls: creates, deletions and commands. `exec_` is `[opensandbox.exec]`,
     # the name of a builtin method on a model.
     create: CreatePacing = CreatePacing()

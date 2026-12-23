@@ -237,7 +237,8 @@ async def test_busy_healthcheck_skips_one_interval(
         )
         started = clock.monotonic()
         await clock.run(wait_healthy(platform, clock, InstanceHandle("sb-1"), "web", unit, started_at=started))
-    assert sent_at == [started + 2, started + 4]  # busy did not consume the single allowed healthcheck failure
+    # busy did not consume the single allowed healthcheck failure; the skipped round backs off to two intervals
+    assert sent_at == [started + 2, started + 6]
 
 
 @pytest.mark.asyncio

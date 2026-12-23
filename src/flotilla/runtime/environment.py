@@ -248,6 +248,7 @@ class Service:
             async def execute(run: Run) -> str:
                 assert run.ready is not None
                 handle = run.ready.handles[self.name]
+                await manager.exec_slots.acquire()
                 try:
                     return await manager.platform.spawn(
                         handle, self._spec(run, args, None, cwd, env, uid, gid, streams), attempt=attempt
@@ -261,6 +262,8 @@ class Service:
                         with suppress(Exception):
                             await manager.cancel_execution(self._env.id, handle, attempt)
                     raise
+                finally:
+                    manager.exec_slots.release()
 
             return await manager.operation(self._env.id, self.name, execute, interrupted)
 

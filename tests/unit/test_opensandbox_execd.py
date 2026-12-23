@@ -897,3 +897,39 @@ async def test_command_waiting_for_a_connection_is_bounded_but_not_sent_or_timed
         result = await asyncio.wait_for(queued, 1)
         assert result.exit_code == 0 and not result.timed_out
         assert (await first).exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_maintenance_command_waiting_for_a_connection_is_not_bounded_by_its_timeout() -> None:
+    # Maintenance (healthcheck, main-process start, stop) waits for its pool until the caller's open/stop budget
+    # ends; its command timeout starts only when it is sent.
+    import asyncio
+
+    from flotilla.platform.clock import SystemClock
+
+    release = asyncio.Event()
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, hold: bool) -> None:
+            self._hold = hold
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"type":"init","text":"cmd"}\n\n'
+            if self._hold:
+                await release.wait()
+            yield b'{"type":"execution_complete"}\n\n'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=Stream(hold=b"first" in request.content))
+
+    async with httpx.AsyncClient(base_url="http://execd.test", transport=httpx.MockTransport(handler)) as client:
+        execd = Execd(Http(client, SystemClock(), slots=asyncio.Semaphore(1)), CURRENT)
+        first = asyncio.create_task(execd.exec(_proc(("echo", "first"))))
+        await asyncio.sleep(0.01)
+        check = asyncio.create_task(execd.exec(_proc(("echo", "check"), timeout_s=0.05)))
+        await asyncio.sleep(0.15)
+        assert not check.done()
+        release.set()
+        result = await asyncio.wait_for(check, 1)
+        assert result.exit_code == 0 and not result.timed_out
+        assert (await first).exit_code == 0

@@ -185,7 +185,7 @@ Flotilla 不支持的字段属于四类之一。含义是后端能兑现的字�
 一个服务可以既有要求健康的依赖者，也有要求成功完成的依赖者。两个条件独立跟踪；只要求成功完成的依赖者不要求该服务通过
 healthcheck。探测命令未超时且退出码为 126 或 127 时，即使在 `start_period` 内也立即判失败。这种失败和重试耗尽时，
 错误信息包含最后一次探测输出（stdout 接 stderr）的末尾 4096 字节和主进程日志尾部。若因执行通道不可用跳过探测，也会
-列出跳过的轮数。
+列出跳过的轮数。连续被跳过的轮次按探测间隔退避（每轮翻倍，最多 16 倍），直到某一轮拿到结果。
 
 ### 卷与 bind 挂载
 
@@ -278,29 +278,29 @@ env 文件值或变量名里的 `$` 无论是否加引号都拒绝。Flotilla �
 | `privileged_extensions` | `{}` | 只为特权服务（包括带 `/dev/fuse`、`/dev/kvm`、`/dev/net/tun` 的服务）发送的额外 `extensions`。设备键 `fuse`、`kvm`、`tun` 按实例逐个写入，不能在这里设置 |
 | `create_fields` | `{}` | 额外的顶层 create 请求字段。Flotilla 管理的字段（`image`、`entrypoint`、`metadata`、`timeout`、`resourceLimits`、`resourceRequests`、`volumes`、`networkPolicy`、`extensions`、`env`、`readOnlyRootFilesystem`、`tmpfsMounts`）拒绝 |
 | `group_extension` | 未设 | 把一个环境的所有沙盒放进一个调度组的扩展键；只有当部署实现了它才设置 |
-| `max_connections` | `100` | 每个连接池的 HTTP 连接数。三个池：控制面、内部命令、用户命令。超过的请求在 Flotilla 里等待；命令的超时从它被发送时开始 |
+| `max_connections` | `1024` | 每个池的在途请求数。三个池：控制面、维护命令（启动、健康检查、停止、状态、文件）、用户命令。超过的请求在 Flotilla 里等待，等待时间不计入超时 |
 | `volume_ownership` | `[]` | 在可写卷条目上由 create 声明 `uid`/`gid`/`mode "0755"` 的实例类别：`"ordinary"` 和/或 `"privileged"`。未列入的类别不发送这些字段，由该次运行自己分配属主 |
 
 `[opensandbox.create]`：
 
 | 键 | 默认值 | 含义 |
 |---|---|---|
-| `rate` | `5.0` | 每秒 create 请求数，进程级 |
-| `concurrency` | `64` | 并发 create 请求数 |
+| `rate` | `100.0` | 每秒 create 请求数，进程级 |
+| `concurrency` | `512` | 并发 create 请求数 |
 | `request_timeout_s` | `60` | 单个 create 请求，从发出时算起，等 `rate` 的时间不计。响应丢失时按标签对账并收养该实例 |
 
 `[opensandbox.reap]`：
 
 | 键 | 默认值 | 含义 |
 |---|---|---|
-| `concurrency` | `16` | 并发删除数 |
+| `concurrency` | `128` | 并发删除数 |
 
 `[opensandbox.exec]`：
 
 | 键 | 默认值 | 含义 |
 |---|---|---|
-| `rate` | `500.0` | 每秒命令请求数 |
-| `concurrency` | `64` | 并发命令数。命令在自己的超时内等一个槽位，等不到就未发送地失败（`CAPACITY`，可重试） |
+| `rate` | `2000.0` | 每秒用户命令请求数 |
+| `concurrency` | `1024` | 并发用户命令数（运行时的执行槽位）。用户命令在自己的超时内等一个槽位，等不到就未发送地失败（`CAPACITY`，可重试）；维护命令走自己的连接池，没有额外闸门 |
 
 `[opensandbox.network]`：
 

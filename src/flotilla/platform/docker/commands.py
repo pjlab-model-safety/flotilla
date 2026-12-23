@@ -36,7 +36,7 @@ from flotilla.platform.base import (
     ProcessStatus,
 )
 from flotilla.platform.docker.api import Demux, DockerApi, container_path, single_member
-from flotilla.platform.pacing import Gated
+from flotilla.platform.pacing import RateLimiter
 from flotilla.platform.toolkit import BUSYBOX, check_env_keys, env_aliases, redirections, signal_name, wrap_argv
 
 RUN_DIR = "/.flotilla/run"  # sticky and world-writable like /tmp: every identity writes its own pid and output
@@ -81,9 +81,13 @@ async def within[T](clock: Clock, seconds: float, work: Awaitable[T]) -> T:
         await asyncio.gather(task, timer, return_exceptions=True)
 
 
-async def _budget(clock: Clock, sent: asyncio.Event, seconds: float) -> None:
-    """Return once `seconds` have passed, or `seconds` after `sent` is set if that comes first."""
-    sleeper = asyncio.ensure_future(clock.sleep(seconds))
+async def _budget(clock: Clock, sent: asyncio.Event, seconds: float, queue_s: float | None) -> None:
+    """Return `seconds` after `sent`; with `queue_s`, earlier if that passes while still unsent."""
+    if queue_s is None:
+        await sent.wait()
+        await clock.sleep(seconds)
+        return
+    sleeper = asyncio.ensure_future(clock.sleep(queue_s))
     waiter = asyncio.ensure_future(sent.wait())
     try:
         await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
@@ -101,11 +105,11 @@ class Commands:
     """Foreground and background commands, their status and output, and confirmed stops, in any container."""
 
     def __init__(
-        self, api: DockerApi, clock: Clock, gate: Gated, *, output_limit: int, confirm_timeout_s: float
+        self, api: DockerApi, clock: Clock, rate: RateLimiter, *, output_limit: int, confirm_timeout_s: float
     ) -> None:
         self._api = api
         self._clock = clock
-        self._gate = gate
+        self._rate = rate
         self._output_limit = output_limit
         self._confirm_timeout_s = confirm_timeout_s
 
@@ -117,10 +121,11 @@ class Commands:
         unknown."""
         if proc.timeout_s is None:
             raise ValueError("exec requires ProcessSpec.timeout_s (only a timeout can end a foreground command)")
+        workload = attempt is not None
         attempt = attempt if attempt is not None else ExecAttempt()
         sent = asyncio.Event()
-        work = asyncio.ensure_future(self._foreground(iid, proc, attempt, sent))
-        timer = asyncio.ensure_future(_budget(self._clock, sent, proc.timeout_s))
+        work = asyncio.ensure_future(self._foreground(iid, proc, attempt, sent, paced=workload))
+        timer = asyncio.ensure_future(_budget(self._clock, sent, proc.timeout_s, proc.timeout_s if workload else None))
         try:
             await asyncio.wait({work, timer}, return_when=asyncio.FIRST_COMPLETED)
             if work.done():
@@ -139,33 +144,33 @@ class Commands:
             timer.cancel()
             await asyncio.gather(work, timer, return_exceptions=True)
 
-    async def _foreground(self, iid: str, proc: ProcessSpec, attempt: ExecAttempt, sent: asyncio.Event) -> ExecResult:
-        await self._gate.acquire()
+    async def _foreground(
+        self, iid: str, proc: ProcessSpec, attempt: ExecAttempt, sent: asyncio.Event, *, paced: bool
+    ) -> ExecResult:
+        if paced:
+            await self._rate.acquire()
+        command = await self._create(iid, proc, background=False)
+        attempt.command_id = str(command)
+        attempt.sent = True
+        sent.set()
+        output = Demux(self._output_limit)
         try:
-            command = await self._create(iid, proc, background=False)
-            attempt.command_id = str(command)
-            attempt.sent = True
-            sent.set()
-            output = Demux(self._output_limit)
-            try:
-                async with self._api.stream(
-                    f"/exec/{command.exec_id}/start", "start exec", json_body={"Detach": False, "Tty": False}
-                ) as response:
-                    async for chunk in response.aiter_bytes():
-                        if not output.feed(chunk):
-                            raise ExecOutcomeUnknown(
-                                "command output exceeds the configured limit", command_id=attempt.command_id
-                            )
-                exit_code = await self._exit_code(command)
-            except ExecOutcomeUnknown:
-                raise
-            except FlotillaError as exc:
-                if exc.category is ErrorCategory.TRANSIENT:
-                    raise ExecOutcomeUnknown("command response was lost", command_id=attempt.command_id) from None
-                raise  # the daemon refused to start it: the container is gone or not running
-            return ExecResult(exit_code, bytes(output.stdout), bytes(output.stderr))
-        finally:
-            self._gate.release()
+            async with self._api.stream(
+                f"/exec/{command.exec_id}/start", "start exec", json_body={"Detach": False, "Tty": False}
+            ) as response:
+                async for chunk in response.aiter_bytes():
+                    if not output.feed(chunk):
+                        raise ExecOutcomeUnknown(
+                            "command output exceeds the configured limit", command_id=attempt.command_id
+                        )
+            exit_code = await self._exit_code(command)
+        except ExecOutcomeUnknown:
+            raise
+        except FlotillaError as exc:
+            if exc.category is ErrorCategory.TRANSIENT:
+                raise ExecOutcomeUnknown("command response was lost", command_id=attempt.command_id) from None
+            raise  # the daemon refused to start it: the container is gone or not running
+        return ExecResult(exit_code, bytes(output.stdout), bytes(output.stderr))
 
     async def _exit_code(self, command: CommandId) -> int:
         deadline = self._clock.monotonic() + EXIT_REPORT_S
@@ -182,27 +187,26 @@ class Commands:
     # Background
 
     async def spawn(self, iid: str, proc: ProcessSpec, *, attempt: ExecAttempt | None = None) -> str:
+        paced = attempt is not None
         attempt = attempt if attempt is not None else ExecAttempt()
-        await self._gate.acquire()
+        if paced:
+            await self._rate.acquire()
+        command = await self._create(iid, proc, background=True)
+        attempt.command_id = str(command)
+        attempt.sent = True
         try:
-            command = await self._create(iid, proc, background=True)
-            attempt.command_id = str(command)
-            attempt.sent = True
-            try:
-                await self._api.request(
-                    "POST",
-                    f"/exec/{command.exec_id}/start",
-                    "start exec",
-                    json_body={"Detach": True, "Tty": False},
-                    ok=(200,),
-                )
-            except FlotillaError as exc:
-                if exc.category is ErrorCategory.TRANSIENT:
-                    raise ExecOutcomeUnknown("background start outcome is unknown", command_id=str(command)) from None
-                raise
-            return str(command)
-        finally:
-            self._gate.release()
+            await self._api.request(
+                "POST",
+                f"/exec/{command.exec_id}/start",
+                "start exec",
+                json_body={"Detach": True, "Tty": False},
+                ok=(200,),
+            )
+        except FlotillaError as exc:
+            if exc.category is ErrorCategory.TRANSIENT:
+                raise ExecOutcomeUnknown("background start outcome is unknown", command_id=str(command)) from None
+            raise
+        return str(command)
 
     async def status(self, command_id: str) -> ProcessStatus:
         command = CommandId.parse(command_id)
