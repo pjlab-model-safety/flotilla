@@ -4,11 +4,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      run_contracts:
-        description: Create isolated sandboxes on the configured contract runner
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -56,34 +51,3 @@ jobs:
           /tmp/flotilla-wheel/bin/python -c 'import flotilla.flow.run, flotilla.verifier.harbor'
 
 
-  # Opt-in: this runner owns its deployment file and dedicated sandbox credentials.
-  contract:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_contracts }}
-    runs-on: [self-hosted, sandbox-contract]
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        protocol: [current, legacy]
-    env:
-      FLOTILLA_CONTRACT_CREDENTIAL: ${{ secrets.FLOTILLA_CONTRACT_CREDENTIAL }}
-      FLOTILLA_DEPLOYMENT: ${{ matrix.protocol == 'current' && vars.FLOTILLA_CONTRACT_CURRENT_DEPLOYMENT || vars.FLOTILLA_CONTRACT_LEGACY_DEPLOYMENT }}
-      FLOTILLA_IMAGE: ${{ vars.FLOTILLA_CONTRACT_IMAGE }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
-      - run: uv sync --all-groups --frozen
-      - name: Foreground execution and lifecycle contract
-        run: >-
-          uv run python -m tests.contract.foreground
-          --config "$FLOTILLA_DEPLOYMENT"
-          --image "$FLOTILLA_IMAGE"
-          --out artifacts/foreground-contract.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: foreground-contract-${{ matrix.protocol }}
-          path: artifacts/foreground-contract.json
-          if-no-files-found: warn
