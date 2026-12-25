@@ -18,6 +18,14 @@ def test_invalid_entry(tmp_path: Path, script: str) -> None:
         load_script(path, "verify")
 
 
+def test_script_exiting_at_import(tmp_path: Path) -> None:
+    """A task's build script under a reserved name exits at import, as setuptools' does on unknown argv."""
+    path = tmp_path / "setup.py"
+    path.write_text("import sys\nsys.exit('no such command')\n")
+    with pytest.raises(ScriptError, match=r"exited at import time.*no such command"):
+        load_script(path, "setup")
+
+
 @pytest.mark.asyncio
 async def test_load_async_entry(tmp_path: Path) -> None:
     path = tmp_path / "setup.py"
